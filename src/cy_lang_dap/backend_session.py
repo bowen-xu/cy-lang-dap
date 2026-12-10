@@ -1,8 +1,7 @@
-"""管理幕后 ``lldb-dap`` 子进程的全双工消息桥接、栈帧/变量净化与 Cy Watch 求值。"""
+"""管理幕后 ``lldb-dap`` 子进程的全双工消息桥接、会话同步与 Cy Watch 调度。"""
 
 from __future__ import annotations
 
-import json
 import queue
 import subprocess
 import threading
@@ -11,11 +10,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, cast
 
+from cy_lang_dap.dap_purifier import (
+    extract_tagged_json,
+    normalize_cy_display_value,
+    purify_scopes_payload,
+    purify_stack_frames_payload,
+    purify_variables_payload,
+)
 from cy_lang_dap.manifest_loader import (
     LoadedDebugManifest,
     clean_dwarf_type_to_cy,
     is_hidden_runtime_symbol,
-    is_hidden_variable_name,
 )
 from cy_lang_dap.transport import DapProtocolError, read_dap_message, write_dap_message
 
@@ -133,7 +138,6 @@ class LldbDapSessionBridge:
         if run_in_terminal:
             launch_payload["runInTerminal"] = True
 
-        # launch 响应在 lldb-dap 收到 configurationDone 后才返回，因此采用异步回调。
         self.send_backend_async("launch", launch_payload, on_launch_response)
 
         if not self._initialized_event.wait(timeout=15.0):
@@ -145,7 +149,6 @@ class LldbDapSessionBridge:
             )
             return
 
-        # 此时 SBTarget 已创建、进程尚未运行：配置异常断点并重放所有源码断点。
         manifest_path_str = (
             str(self._manifest.manifest_path)
             if self._manifest.manifest_path is not None
@@ -200,7 +203,6 @@ class LldbDapSessionBridge:
         """获取并净化调用栈：还原 Cy 可读函数名，过滤底层 C/C++/EH 运行时帧。"""
 
         query_args = dict(arguments)
-        # 始终从第 0 帧拉取充足栈深以保证隐藏内部帧后帧列表连续准确。
         requested_start = int(cast(int, arguments.get("startFrame", 0) or 0))
         requested_levels = int(cast(int, arguments.get("levels", 20) or 20))
         query_args["startFrame"] = 0
@@ -216,44 +218,19 @@ class LldbDapSessionBridge:
         if not isinstance(raw_frames, list):
             return resp
 
-        visible_frames: list[dict[str, object]] = []
-        fallback_frame: dict[str, object] | None = None
-        for item in raw_frames:
-            if not isinstance(item, Mapping):
-                continue
-            frame = dict(cast(Mapping[str, object], item))
-            frame_id = frame.get("id")
-            raw_name = str(frame.get("name", ""))
-            if isinstance(frame_id, int):
-                with self._state_lock:
-                    self._frame_raw_names[frame_id] = raw_name
-
-            src = frame.get("source")
-            src_path = (
-                str(cast(Mapping[str, object], src).get("path", ""))
-                if isinstance(src, Mapping)
-                else None
-            )
-            display_name, is_hidden = self._manifest.classify_frame(raw_name, src_path)
-            frame["name"] = display_name
-            if fallback_frame is None and src_path and src_path.endswith(".cy"):
-                fallback_frame = frame
-            if not is_hidden:
-                visible_frames.append(frame)
-
-        if not visible_frames and fallback_frame is not None:
-            visible_frames.append(fallback_frame)
-
-        sliced = (
-            visible_frames[requested_start : requested_start + requested_levels]
-            if requested_levels > 0
-            else visible_frames[requested_start:]
+        sliced, total, raw_names = purify_stack_frames_payload(
+            raw_frames=raw_frames,
+            manifest=self._manifest,
+            requested_start=requested_start,
+            requested_levels=requested_levels,
         )
+        with self._state_lock:
+            self._frame_raw_names.update(raw_names)
         return {
             "success": True,
             "body": {
                 "stackFrames": sliced,
-                "totalFrames": len(visible_frames),
+                "totalFrames": total,
             },
         }
 
@@ -271,26 +248,12 @@ class LldbDapSessionBridge:
         if not isinstance(raw_scopes, list):
             return resp
 
-        clean_scopes: list[dict[str, object]] = []
-        for item in raw_scopes:
-            if not isinstance(item, Mapping):
-                continue
-            scope = dict(cast(Mapping[str, object], item))
-            name = str(scope.get("name", ""))
-            lower = name.lower()
-            if "register" in lower:
-                continue
-            is_global = "global" in lower or "static" in lower
-            if not is_global and "local" not in lower and "argument" not in lower:
-                continue
-            scope["name"] = "Globals" if is_global else "Locals"
-            scope["expensive"] = is_global
-            var_ref = scope.get("variablesReference")
-            if isinstance(var_ref, int) and var_ref > 0:
-                with self._state_lock:
-                    self._scope_meta[var_ref] = (frame_id, is_global)
-            clean_scopes.append(scope)
-
+        clean_scopes, scope_meta = purify_scopes_payload(
+            raw_scopes=raw_scopes,
+            frame_id=frame_id,
+        )
+        with self._state_lock:
+            self._scope_meta.update(scope_meta)
         return {"success": True, "body": {"scopes": clean_scopes}}
 
     def purified_variables(self, arguments: Mapping[str, object]) -> dict[str, object]:
@@ -317,43 +280,13 @@ class LldbDapSessionBridge:
         if not isinstance(raw_vars, list):
             return resp
 
-        clean_vars: list[dict[str, object]] = []
-        for item in raw_vars:
-            if not isinstance(item, Mapping):
-                continue
-            var_entry = dict(cast(Mapping[str, object], item))
-            raw_var_name = str(var_entry.get("name", ""))
-            if is_top_scope and is_hidden_variable_name(raw_var_name):
-                continue
-
-            if is_global_scope:
-                stripped_sym = (
-                    raw_var_name[1:] if raw_var_name.startswith("_") else raw_var_name
-                )
-                g_meta = self._manifest.globals_by_symbol.get(
-                    raw_var_name
-                ) or self._manifest.globals_by_symbol.get(
-                    stripped_sym
-                ) or self._manifest.globals_by_name.get(raw_var_name)
-                if self._manifest.manifest_path is not None and g_meta is None:
-                    # 隐藏 C++ 标准库与 Cy 接口 vtable 全局符号。
-                    continue
-                if g_meta is not None:
-                    var_entry["name"] = g_meta.name
-                    raw_var_name = g_meta.name
-
-            raw_type = str(var_entry.get("type", ""))
-            cy_type = self._manifest.resolve_variable_type(
-                raw_frame_name,
-                raw_var_name,
-                raw_type,
-                is_global=is_global_scope,
-            )
-            var_entry["type"] = cy_type
-            raw_val = str(var_entry.get("value", ""))
-            var_entry["value"] = _normalize_cy_display_value(raw_val, cy_type)
-            clean_vars.append(var_entry)
-
+        clean_vars = purify_variables_payload(
+            raw_vars=raw_vars,
+            manifest=self._manifest,
+            raw_frame_name=raw_frame_name,
+            is_top_scope=is_top_scope,
+            is_global_scope=is_global_scope,
+        )
         return {"success": True, "body": {"variables": clean_vars}}
 
     def set_variable(self, arguments: Mapping[str, object]) -> dict[str, object]:
@@ -374,9 +307,7 @@ class LldbDapSessionBridge:
             body = dict(cast(Mapping[str, object], raw_body))
             cy_type = clean_dwarf_type_to_cy(str(body.get("type", "")))
             body["type"] = cy_type
-            body["value"] = _normalize_cy_display_value(
-                str(body.get("value", "")), cy_type
-            )
+            body["value"] = normalize_cy_display_value(str(body.get("value", "")), cy_type)
             return {"success": True, "body": body}
         return resp
 
@@ -387,7 +318,7 @@ class LldbDapSessionBridge:
             "print(lldb_formatters.inspect_exception_json())",
             frame_id=None,
         )
-        parsed = _extract_tagged_json(out, "__CY_EXC__:")
+        parsed = extract_tagged_json(out, "__CY_EXC__:")
         if parsed is not None:
             exc_id = str(parsed.get("exceptionId", "Exception"))
             desc = str(parsed.get("description", ""))
@@ -412,9 +343,7 @@ class LldbDapSessionBridge:
             },
         }
 
-    def evaluate_cy_expression(
-        self, arguments: Mapping[str, object]
-    ) -> dict[str, object]:
+    def evaluate_cy_expression(self, arguments: Mapping[str, object]) -> dict[str, object]:
         """在指定栈帧上安全求值 Cy Watch / Hover / Debug Console 表达式。"""
 
         expr = str(arguments.get("expression", "")).strip()
@@ -424,7 +353,7 @@ class LldbDapSessionBridge:
             f"print(lldb_formatters.eval_watch_json({expr!r}))",
             frame_id=frame_id,
         )
-        parsed = _extract_tagged_json(out, "__CY_EVAL__:")
+        parsed = extract_tagged_json(out, "__CY_EVAL__:")
         if parsed is None:
             return {
                 "success": False,
@@ -440,11 +369,7 @@ class LldbDapSessionBridge:
                 self._frame_raw_names.get(frame_id) if frame_id is not None else None
             )
         raw_type = str(parsed.get("type", "unknown"))
-        cy_type = self._manifest.resolve_variable_type(
-            raw_frame_name,
-            expr,
-            raw_type,
-        )
+        cy_type = self._manifest.resolve_variable_type(raw_frame_name, expr, raw_type)
         return {
             "success": True,
             "body": {
@@ -618,8 +543,7 @@ class LldbDapSessionBridge:
             msg = self._event_queue.get()
             if msg is None:
                 break
-            mtype = msg.get("type")
-            if mtype == "request":
+            if msg.get("type") == "request":
                 self._handle_backend_reverse_request(msg)
                 continue
             event_name = str(msg.get("event", ""))
@@ -637,9 +561,7 @@ class LldbDapSessionBridge:
             elif event_name == "stopped":
                 self._handle_stopped_event(body)
             else:
-                self._emit_to_client(
-                    {"type": "event", "event": event_name, "body": body}
-                )
+                self._emit_to_client({"type": "event", "event": event_name, "body": body})
 
     def _handle_backend_reverse_request(self, msg: Mapping[str, object]) -> None:
         command = str(msg.get("command", ""))
@@ -663,9 +585,7 @@ class LldbDapSessionBridge:
                 for token in ("cy_throw", "cy_terminate", "terminate", "abort", "cxa")
             ):
                 exc_resp = self.exception_info()
-                exc_body = cast(
-                    Mapping[str, object], exc_resp.get("body") or {}
-                )
+                exc_body = cast(Mapping[str, object], exc_resp.get("body") or {})
                 exc_id = str(exc_body.get("exceptionId", "Exception"))
                 exc_desc = str(exc_body.get("description", ""))
                 body["reason"] = "exception"
@@ -686,34 +606,3 @@ class LldbDapSessionBridge:
             if isinstance(frames, list) and frames and isinstance(frames[0], Mapping):
                 return str(cast(Mapping[str, object], frames[0]).get("name", ""))
         return ""
-
-
-def _normalize_cy_display_value(raw_value: str, cy_type: str) -> str:
-    """将底层 C 标量字面量或冗余指针头部转换为干净的 Cy 值文本。"""
-
-    val = raw_value.strip()
-    if cy_type == "bool":
-        if val in {"true", "1", "(bool) true"}:
-            return "True"
-        if val in {"false", "0", "(bool) false"}:
-            return "False"
-    # 对 cy_list / cy_dict / cy_set 剥离 LLDB 默认附带的 0x... 裸指针前缀，只展示摘要。
-    if cy_type.startswith(("list[", "dict[", "set[")) and val.startswith("0x"):
-        space_idx = val.find(" ")
-        if space_idx > 0:
-            return val[space_idx + 1 :].strip()
-    return val
-
-
-def _extract_tagged_json(output: str, prefix: str) -> dict[str, object] | None:
-    for line in output.splitlines():
-        idx = line.find(prefix)
-        if idx >= 0:
-            json_part = line[idx + len(prefix) :].strip()
-            try:
-                parsed = cast(object, json.loads(json_part))
-            except json.JSONDecodeError:
-                return None
-            if isinstance(parsed, dict):
-                return cast(dict[str, object], parsed)
-    return None
