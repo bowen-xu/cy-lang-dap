@@ -8,7 +8,16 @@ version = "0.1.0"
 description = "Debug Adapter Protocol implementation for the Cy programming language"
 readme = "README.md"
 requires-python = ">=3.14"
+license = { file = "LICENSE" }
+authors = [
+    { name = "Bowen Xu" },
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/bowen-xu/cy-lang-dap"
+Repository = "https://github.com/bowen-xu/cy-lang-dap.git"
+Issues = "https://github.com/bowen-xu/cy-lang-dap/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
