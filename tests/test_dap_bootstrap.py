@@ -1,4 +1,4 @@
-"""Cy DAP 帧传输与握手生命周期快速单测。"""
+"""Unit tests for Cy DAP frame transport and handshake lifecycle."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Cy 调试适配器（DAP）命令行启动入口。"""
+"""CLI entry point for the Cy Debug Adapter (DAP)."""
 
 from __future__ import annotations
 
@@ -11,10 +11,10 @@ from cy_lang_dap.server import ADAPTER_NAME, ADAPTER_VERSION, CyDebugAdapterServ
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    """构建调试适配器命令行参数解析器。
+    """Build the CLI argument parser for the debug adapter.
 
     Returns:
-        配置完成的命令行参数解析器。
+        Configured argument parser.
     """
     parser = argparse.ArgumentParser(prog=ADAPTER_NAME, description="Cy Debug Adapter")
     _ = parser.add_argument(
@@ -44,13 +44,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """解析参数并启动标准输入输出 DAP 消息循环。
+    """Parse CLI arguments and start the stdio DAP message loop.
 
     Args:
-        argv: 可选的命令行参数序列。
+        argv: Optional sequence of CLI arguments.
 
     Returns:
-        进程退出状态码。
+        Process exit status code.
     """
     args = build_arg_parser().parse_args(argv)
     server = CyDebugAdapterServer(

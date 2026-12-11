@@ -1,4 +1,4 @@
-"""DAP 标准 Content-Length 字节流帧编码与解码传输工具。"""
+"""DAP Content-Length byte-stream framing encoder and decoder."""
 
 from __future__ import annotations
 
@@ -15,17 +15,17 @@ __all__: list[str] = [
 
 
 class DapProtocolError(Exception):
-    """表示 DAP 帧头或 JSON 负载不符合协议格式。"""
+    """Raised when a DAP frame header or JSON payload violates the protocol."""
 
 
 def encode_dap_message(message: Mapping[str, object]) -> bytes:
-    """将单条 DAP 消息字典编码为带 Content-Length 帧头的字节串。
+    """Encode a single DAP message dict into bytes with a Content-Length header.
 
     Args:
-        message: 待发送的 DAP 请求、响应或事件字典。
+        message: Outgoing DAP request, response, or event dict.
 
     Returns:
-        符合 DAP 规范的字节帧。
+        Protocol-compliant byte frame.
     """
     body = json.dumps(dict(message), ensure_ascii=False).encode("utf-8")
     header = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
@@ -33,27 +33,27 @@ def encode_dap_message(message: Mapping[str, object]) -> bytes:
 
 
 def write_dap_message(stream: BinaryIO, message: Mapping[str, object]) -> None:
-    """将单条 DAP 消息写入二进制输出流并立即刷新。
+    """Write a single DAP message to a binary output stream and flush immediately.
 
     Args:
-        stream: 目标二进制输出流。
-        message: 待发送的 DAP 消息字典。
+        stream: Target binary output stream.
+        message: Outgoing DAP request, response, or event dict.
     """
     _ = stream.write(encode_dap_message(message))
     stream.flush()
 
 
 def read_dap_message(stream: BinaryIO) -> dict[str, object] | None:
-    """从二进制输入流读取并解码下一条 DAP 消息。
+    """Read and decode the next DAP message from a binary input stream.
 
     Args:
-        stream: 源二进制输入流。
+        stream: Source binary input stream.
 
     Returns:
-        解码后的消息字典；当流在帧边界处正常到达 EOF 时返回 ``None``。
+        Decoded message dict, or ``None`` on clean EOF at a frame boundary.
 
     Raises:
-        DapProtocolError: 缺少 Content-Length 头、长度非法、流中途截断或 JSON 无效。
+        DapProtocolError: On missing/invalid Content-Length, truncation, or invalid JSON.
     """
     content_length: int | None = None
     saw_header_bytes = False
@@ -94,7 +94,7 @@ def read_dap_message(stream: BinaryIO) -> dict[str, object] | None:
 
 
 def _read_exact(stream: BinaryIO, size: int) -> bytes:
-    """从二进制流精确读取指定字节数，不足时抛出协议错误。"""
+    """Read an exact number of bytes from a binary stream, raising on premature EOF."""
     chunks: list[bytes] = []
     remaining = size
     while remaining > 0:

@@ -1,4 +1,4 @@
-"""封装与 LLDB ``SBValue`` / ``SBProcess`` 内存读取交互的底层工具与会话状态表。"""
+"""Low-level helpers for LLDB ``SBValue`` / ``SBProcess`` memory reads and session state."""
 
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ SESSION_STATE: dict[str, object] = {
 
 
 def getattr_call(target: object, method_name: str, *args: object) -> object:
-    """在动态 ``lldb.SB*`` 句柄上安全调用方法。"""
+    """Safely invoke a method on a dynamic ``lldb.SB*`` handle."""
 
     fn = getattr(target, method_name, None)  # noqa: B009
     if callable(fn):
@@ -58,7 +58,7 @@ def getattr_call(target: object, method_name: str, *args: object) -> object:
 
 
 def new_sb_error() -> object:
-    """创建新的 ``lldb.SBError`` 实例（脱机单测时返回 ``None``）。"""
+    """Create a new ``lldb.SBError`` instance (returns ``None`` in offline unit tests)."""
 
     if LLDB_MODULE is None:
         return None
@@ -66,7 +66,7 @@ def new_sb_error() -> object:
 
 
 def read_process_bytes(process: object, address: int, size: int) -> bytes | None:
-    """从被调试进程虚拟地址安全读取字节切片。"""
+    """Safely read a byte slice from a debuggee virtual address."""
 
     if address <= 0 or size < 0:
         return None
@@ -81,7 +81,7 @@ def read_process_bytes(process: object, address: int, size: int) -> bytes | None
 
 
 def int_from(raw: object, default: int = 0) -> int:
-    """将动态返回对象窄化为整数。"""
+    """Narrow a dynamic return value to an integer."""
 
     if isinstance(raw, int):
         return raw
@@ -89,7 +89,7 @@ def int_from(raw: object, default: int = 0) -> int:
 
 
 def deref_if_pointer(valobj: object) -> object:
-    """若 ``SBValue`` 为非空指针则解引用并剥离合成包装层以读取原始结构体成员。"""
+    """Dereference non-null pointer ``SBValue``s and strip synthetic wrappers to read raw fields."""
 
     non_synth = getattr_call(valobj, "GetNonSyntheticValue") or valobj
     vtype = getattr_call(non_synth, "GetType")
@@ -104,7 +104,7 @@ def deref_if_pointer(valobj: object) -> object:
 
 
 def child_signed(struct_val: object, name: str, default: int = -1) -> int:
-    """读取结构体指定有符号整数字段。"""
+    """Read a signed integer field from a struct ``SBValue``."""
 
     child = getattr_call(struct_val, "GetChildMemberWithName", name)
     if child is None or not bool(getattr_call(child, "IsValid")):
@@ -114,7 +114,7 @@ def child_signed(struct_val: object, name: str, default: int = -1) -> int:
 
 
 def child_unsigned(struct_val: object, name: str, default: int = 0) -> int:
-    """读取结构体指定无符号整数字段或指针地址。"""
+    """Read an unsigned integer field or pointer address from a struct ``SBValue``."""
 
     child = getattr_call(struct_val, "GetChildMemberWithName", name)
     if child is None or not bool(getattr_call(child, "IsValid")):
@@ -124,19 +124,19 @@ def child_unsigned(struct_val: object, name: str, default: int = 0) -> int:
 
 
 def process_of(valobj: object) -> object | None:
-    """返回 ``SBValue`` 关联的 ``SBProcess``。"""
+    """Return the ``SBProcess`` associated with an ``SBValue``."""
 
     return getattr_call(valobj, "GetProcess")
 
 
 def target_of(valobj: object) -> object | None:
-    """返回 ``SBValue`` 关联的 ``SBTarget``。"""
+    """Return the ``SBTarget`` associated with an ``SBValue``."""
 
     return getattr_call(valobj, "GetTarget")
 
 
 def decode_cy_str_from_valobj(valobj: object) -> str | None:
-    """从 ``cy_str_t { ptr, len }`` 读取并解码 UTF-8 文本。"""
+    """Read and decode UTF-8 text from ``cy_str_t { ptr, len }``."""
 
     base = deref_if_pointer(valobj)
     ptr = child_unsigned(base, "ptr", 0)
@@ -159,7 +159,7 @@ def decode_cy_str_from_valobj(valobj: object) -> str | None:
 
 
 def split_top_level_pipes(inner: str) -> list[str]:
-    """按顶层 ``|`` 拆分 ``cy_variant[T1 | T2]`` 的分支类型名。"""
+    """Split branch type names of ``cy_variant[T1 | T2]`` at top-level ``|`` delimiters."""
 
     parts: list[str] = []
     depth = 0
@@ -179,7 +179,7 @@ def split_top_level_pipes(inner: str) -> list[str]:
 
 
 def resolve_cy_type_to_sbtype(target: object, cy_type: str) -> object | None:
-    """在当前 ``SBTarget`` DWARF 符号表中查找 Cy 类型名对应的 ``SBType``。"""
+    """Look up the DWARF ``SBType`` for a Cy type name in the current ``SBTarget``."""
 
     if LLDB_MODULE is None or target is None:
         return None

@@ -1,10 +1,12 @@
-"""对标 ``debugpy/launcher`` 的轻量集成终端启动器。
+"""Lightweight integrated-terminal launcher modeled after ``debugpy/launcher``.
 
-由 VS Code 标准 DAP ``runInTerminal`` 拉起，使终端展示清晰的
-``/usr/bin/env <python> .../cy_lang_dap/launcher.py <token> -- <file.cy>`` 命令行。
-在 ``os.execv`` 移交控制权前，向 ``lldb-dap --launch-target`` 注入公开参数 ``--stdio ::``
-（三个空条目按 ``lldb-dap`` 规范表示不重定向 ``stdin:stdout:stderr``），从而保持 100% 原生终端 TTY，
-并原生跳过未传 ``--stdio`` 时硬编码的 ``ESC [ H ESC [ 2 J ESC [ 3 J`` 清屏分支。
+Spawned by VS Code's standard DAP ``runInTerminal`` request so the terminal displays a clean
+``/usr/bin/env <python> .../cy_lang_dap/launcher.py <token> -- <file.cy>`` command line.
+Before handing off control via ``os.execv``, injects ``--stdio ::`` before
+``lldb-dap --launch-target`` (three empty entries mean no redirection of
+``stdin:stdout:stderr`` per ``lldb-dap``), preserving the native terminal TTY and skipping
+the hardcoded ``ESC [ H ESC [ 2 J ESC [ 3 J`` screen-clear branch used when ``--stdio`` is
+omitted.
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ LLDB_CLEAR_SEQUENCE: Final[bytes] = b"\x1b[H\x1b[2J\x1b[3J"
 
 
 def launch_spec_path_for_token(token: str) -> Path:
-    """根据单次会话令牌返回跨进程一致的临时启动描述文件路径。"""
+    """Return the cross-process temporary launch descriptor path for a session token."""
 
     safe_token = "".join(ch for ch in token if ch.isalnum() or ch in ("-", "_"))
     base_dir = Path("/tmp") if os.name != "nt" else Path(os.environ.get("TEMP") or ".")
@@ -36,17 +38,17 @@ def launch_spec_path_for_token(token: str) -> Path:
 
 
 def inject_no_redirect_stdio_flag(cmd: Sequence[str]) -> list[str]:
-    """在 ``--launch-target`` 前注入 ``--stdio ::`` 以保持原终端 TTY 并抑制硬编码清屏。
+    """Inject ``--stdio ::`` before ``--launch-target`` to keep the TTY and skip screen clear.
 
-    ``lldb-dap`` 的 ``LaunchRunInTerminalTarget`` 仅在未指定 ``--stdio`` 时才会向 ``xterm*``
-    终端写入 ``\\033[H\\033[2J\\033[3J``；而 ``--stdio`` 以冒号分隔 ``stdin:stdout:stderr``，
-    空字符串条目在 ``lldb-dap`` 规范中明确定义为“不做重定向”。
+    ``lldb-dap``'s ``LaunchRunInTerminalTarget`` only writes ``\\033[H\\033[2J\\033[3J`` to
+    ``xterm*`` terminals when ``--stdio`` is omitted; ``--stdio`` uses colon-separated
+    ``stdin:stdout:stderr``, where empty entries mean no redirection.
 
     Args:
-        cmd: ``lldb-dap`` 在 ``runInTerminal`` 请求中给出的原始命令参数序列。
+        cmd: Original command argument sequence from ``lldb-dap``'s ``runInTerminal`` request.
 
     Returns:
-        注入 ``--stdio ::`` 后的新命令参数列表；若原本已显式包含 ``--stdio`` 则原样返回副本。
+        New argument list with ``--stdio ::`` injected, or a copy if ``--stdio`` is already set.
     """
 
     patched = list(cmd)
@@ -61,7 +63,7 @@ def inject_no_redirect_stdio_flag(cmd: Sequence[str]) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """解析单次启动令牌并在当前终端原地 ``execv`` 调试目标。"""
+    """Resolve the one-shot launch token and ``execv`` the debug target in the current terminal."""
 
     args = list(sys.argv[1:] if argv is None else argv)
     if not args:

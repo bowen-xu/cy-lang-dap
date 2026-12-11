@@ -1,4 +1,4 @@
-"""Cy 调试适配器（DAP）核心服务循环、自动构建编排与能力声明。"""
+"""Core Cy Debug Adapter (DAP) service loop, auto-build orchestration, and capabilities."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ _PASSTHROUGH_COMMANDS: Final[frozenset[str]] = frozenset(
 
 
 def default_cy_dap_capabilities() -> dict[str, object]:
-    """返回对标 Python Debugger 体验的 Cy DAP 初始化能力声明。"""
+    """Return Cy DAP initialize capabilities modeled after the Python Debugger experience."""
 
     return {
         "supportsConfigurationDoneRequest": True,
@@ -73,7 +73,7 @@ def default_cy_dap_capabilities() -> dict[str, object]:
 
 
 class CyDebugAdapterServer:
-    """管理单次 Cy DAP 调试会话的请求分派、自动 ``-g`` 构建与幕后引擎生命周期。"""
+    """Manage request dispatch, ``-g`` auto-build, and backend lifecycle for a Cy DAP session."""
 
     compiler_root: Path | None
     lldb_dap_path: Path | None
@@ -126,7 +126,7 @@ class CyDebugAdapterServer:
         self._launched_source_path = ""
 
     def serve_streams(self, reader: BinaryIO, writer: BinaryIO) -> None:
-        """在给定输入输出字节流上运行全双工 DAP 消息循环直至会话结束。"""
+        """Run the full-duplex DAP message loop on the given byte streams until session exit."""
 
         self._active_writer = writer
         try:
@@ -142,7 +142,7 @@ class CyDebugAdapterServer:
             self._active_writer = None
 
     def handle_message(self, message: Mapping[str, object]) -> list[dict[str, object]]:
-        """处理单条客户端 DAP 请求或反向响应，返回同步发回客户端的消息列表。"""
+        """Handle one client DAP request or reverse response and return synchronous replies."""
 
         msg_type = message.get("type")
         if msg_type == "response":

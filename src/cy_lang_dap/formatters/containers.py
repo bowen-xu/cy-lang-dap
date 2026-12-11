@@ -1,4 +1,4 @@
-"""Cy 字符串、容器、``variant`` 与 ``vref`` 的 LLDB 摘要及树状展开器。"""
+"""LLDB summary and synthetic children providers for Cy strings, containers, variant, and vref."""
 
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ __all__: list[str] = [
 
 
 def format_sbvalue_inline(valobj: object, depth: int = 0) -> str:
-    """将任意 ``SBValue`` 递归渲染为单行 Cy 值文本。"""
+    """Recursively render any ``SBValue`` as a single-line Cy value string."""
 
     if valobj is None or not bool(getattr_call(valobj, "IsValid")):
         return "<invalid>"
@@ -98,14 +98,14 @@ def format_sbvalue_inline(valobj: object, depth: int = 0) -> str:
 
 
 def cy_str_summary(valobj: object, _internal_dict: object) -> str:
-    """将 ``cy_str_t { ptr, len }`` 格式化为带引号的 UTF-8 字符串字面量。"""
+    """Format ``cy_str_t { ptr, len }`` as a quoted UTF-8 string literal."""
 
     decoded = decode_cy_str_from_valobj(valobj)
     return repr(decoded) if decoded is not None else "<uninitialized str>"
 
 
 def list_active_elements(valobj: object, limit: int) -> tuple[int, list[object]] | None:
-    """读取 ``cy_list[T]`` 的已初始化有效元素列表。"""
+    """Read the initialized live elements of ``cy_list[T]``."""
 
     non_synth = getattr_call(valobj, "GetNonSyntheticValue") or valobj
     vtype = getattr_call(non_synth, "GetType")
@@ -154,7 +154,7 @@ def list_active_elements(valobj: object, limit: int) -> tuple[int, list[object]]
 
 
 def cy_list_summary(valobj: object, _internal_dict: object) -> str:
-    """将 ``cy_list[T]`` 格式化为 ``[v0, v1, ...]`` 预览摘要。"""
+    """Format ``cy_list[T]`` as a ``[v0, v1, ...]`` preview summary."""
 
     parsed = list_active_elements(valobj, MAX_PREVIEW_ITEMS)
     if parsed is None:
@@ -167,7 +167,7 @@ def cy_list_summary(valobj: object, _internal_dict: object) -> str:
 
 
 class CyListSyntheticProvider:
-    """为 ``cy_list[T]`` 提供 ``[0]``, ``[1]``, ... 树状子节点展开。"""
+    """Provide ``[0]``, ``[1]``, ... synthetic children for ``cy_list[T]``."""
 
     valobj: object
     _items: list[object]
@@ -201,7 +201,7 @@ def dict_active_entries(
     valobj: object,
     limit: int,
 ) -> tuple[int, list[tuple[object, object]]] | None:
-    """扫描哈希表 ``states == 1`` 的活跃槽位提取 ``(key_sbval, val_sbval)``。"""
+    """Scan hash table slots with ``states == 1`` and extract ``(key_sbval, val_sbval)`` pairs."""
 
     non_synth = getattr_call(valobj, "GetNonSyntheticValue") or valobj
     vtype = getattr_call(non_synth, "GetType")
@@ -270,7 +270,7 @@ def dict_active_entries(
 
 
 def cy_dict_summary(valobj: object, _internal_dict: object) -> str:
-    """将 ``cy_dict[K, V]`` 格式化为 ``{k: v, ...}`` 预览摘要。"""
+    """Format ``cy_dict[K, V]`` as a ``{k: v, ...}`` preview summary."""
 
     parsed = dict_active_entries(valobj, MAX_PREVIEW_ITEMS)
     if parsed is None:
@@ -286,7 +286,7 @@ def cy_dict_summary(valobj: object, _internal_dict: object) -> str:
 
 
 class CyDictSyntheticProvider:
-    """为 ``cy_dict[K, V]`` 暴露有效槽位的 ``[key] -> value`` 子节点。"""
+    """Expose active ``[key] -> value`` synthetic children for ``cy_dict[K, V]``."""
 
     valobj: object
     _values: list[object]
@@ -362,7 +362,7 @@ def _set_active_elements(valobj: object, limit: int) -> tuple[int, list[object]]
 
 
 def cy_set_summary(valobj: object, _internal_dict: object) -> str:
-    """将 ``cy_set[T]`` 格式化为 ``{v0, v1, ...}`` 预览摘要。"""
+    """Format ``cy_set[T]`` as a ``{v0, v1, ...}`` preview summary."""
 
     parsed = _set_active_elements(valobj, MAX_PREVIEW_ITEMS)
     if parsed is None:
@@ -377,7 +377,7 @@ def cy_set_summary(valobj: object, _internal_dict: object) -> str:
 
 
 class CySetSyntheticProvider:
-    """为 ``cy_set[T]`` 暴露有效元素子节点。"""
+    """Expose live element synthetic children for ``cy_set[T]``."""
 
     valobj: object
     _items: list[object]
@@ -408,7 +408,7 @@ class CySetSyntheticProvider:
 
 
 def cy_tuple_summary(valobj: object, _internal_dict: object) -> str:
-    """将 ``cy_tuple[...]`` 格式化为 ``(v0, v1, ...)`` 预览摘要。"""
+    """Format ``cy_tuple[...]`` as a ``(v0, v1, ...)`` preview summary."""
 
     base = getattr_call(valobj, "GetNonSyntheticValue") or valobj
     count = int_from(getattr_call(base, "GetNumChildren"), 0)
@@ -424,7 +424,7 @@ def cy_tuple_summary(valobj: object, _internal_dict: object) -> str:
 
 
 class CyTupleSyntheticProvider:
-    """将 ``cy_tuple`` 的 ``_0, _1`` 成员重命名为 ``[0], [1]`` 子节点。"""
+    """Rename ``cy_tuple`` members ``_0, _1`` to ``[0], [1]`` synthetic children."""
 
     valobj: object
     _children: list[object]
@@ -469,7 +469,7 @@ class CyTupleSyntheticProvider:
 
 
 def variant_active_member(valobj: object) -> tuple[str, object | None] | None:
-    """按 ``cy_variant`` 当前 ``tag`` 动态投影激活分支的 Cy 类型与值。"""
+    """Project the active branch's Cy type and value from a ``cy_variant`` using its ``tag``."""
 
     base = deref_if_pointer(valobj)
     vtype = getattr_call(base, "GetType")
@@ -498,7 +498,7 @@ def variant_active_member(valobj: object) -> tuple[str, object | None] | None:
 
 
 def cy_variant_summary(valobj: object, _internal_dict: object) -> str:
-    """将 ``cy_variant[...]`` 还原为当前激活 tag 对应分支的值与类型摘要。"""
+    """Summarize ``cy_variant[...]`` using the active tag's branch value and type."""
 
     resolved = variant_active_member(valobj)
     if resolved is None:
@@ -512,7 +512,7 @@ def cy_variant_summary(valobj: object, _internal_dict: object) -> str:
 
 
 class CyVariantSyntheticProvider:
-    """为 ``cy_variant[...]`` 暴露当前激活的 ``value`` 子节点。"""
+    """Expose the active ``value`` synthetic child for ``cy_variant[...]``."""
 
     valobj: object
     _children: list[object]
@@ -540,7 +540,7 @@ class CyVariantSyntheticProvider:
 
 
 def cy_vref_summary(valobj: object, _internal_dict: object) -> str:
-    """将 ``cy_vref[...]`` 格式化为简洁接口引用摘要。"""
+    """Format ``cy_vref[...]`` as a concise protocol-reference summary."""
 
     base = deref_if_pointer(valobj)
     data_ptr = child_unsigned(base, "data", 0)

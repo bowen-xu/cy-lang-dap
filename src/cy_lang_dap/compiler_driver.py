@@ -1,4 +1,4 @@
-"""负责定位 ``lldb-dap`` 与 ``cyc`` 并在 ``launch`` 阶段执行 ``-g`` 自动调试编译。"""
+"""Locate ``lldb-dap`` and ``cyc`` and perform automatic ``-g`` debug builds on ``launch``."""
 
 from __future__ import annotations
 
@@ -22,12 +22,12 @@ __all__: list[str] = [
 
 
 class CyDebugBuildError(Exception):
-    """表示启动调试前自动编译 ``.cy`` 目标程序失败。"""
+    """Raised when automatic ``.cy`` debug compilation fails before launch."""
 
 
 @dataclass(frozen=True, slots=True)
 class DebugBuildArtifact:
-    """封装一次 ``-g`` 调试构建产出的可执行文件与侧车清单。"""
+    """Hold the executable and sidecar manifest produced by a ``-g`` debug build."""
 
     source_path: Path
     executable_path: Path
@@ -36,7 +36,7 @@ class DebugBuildArtifact:
 
 
 def discover_compiler_root(explicit_root: Path | None = None) -> Path:
-    """定位包含 ``cyc/`` 的主仓库根目录。"""
+    """Locate the main repository root directory containing ``cyc/``."""
 
     candidates: list[Path] = []
     if explicit_root is not None:
@@ -44,7 +44,7 @@ def discover_compiler_root(explicit_root: Path | None = None) -> Path:
     env_root = os.environ.get("CY_COMPILER_ROOT")
     if env_root:
         candidates.append(Path(env_root))
-    # dap/ 作为子模块挂载在主仓库 <root>/dap 下。
+    # dap/ lives under <root>/dap in the main repository.
     candidates.append(Path(__file__).resolve().parents[3])
     candidates.append(Path.cwd())
 
@@ -58,7 +58,7 @@ def discover_compiler_root(explicit_root: Path | None = None) -> Path:
 
 
 def discover_lldb_dap(explicit_path: Path | None = None) -> Path:
-    """自动探测本机可用的 ``lldb-dap`` 可执行文件路径。"""
+    """Auto-detect an available local ``lldb-dap`` executable path."""
 
     candidates: list[str] = []
     if explicit_path is not None:
@@ -102,7 +102,7 @@ def build_cy_debug_target(
     compiler_root: Path,
     cache_dir: Path | None = None,
 ) -> DebugBuildArtifact:
-    """对给定 ``.cy`` 源文件执行带 DWARF 与侧车清单的 ``build -g`` 构建。"""
+    """Run ``build -g`` on the given ``.cy`` source to emit DWARF and a sidecar manifest."""
 
     resolved_source = source_path.resolve()
     if not resolved_source.is_file():

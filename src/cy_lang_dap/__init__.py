@@ -1,4 +1,4 @@
-"""Cy 语言专属调试适配器（DAP）公共导出包。"""
+"""Public package exports for the Cy Debug Adapter (DAP)."""
 
 from __future__ import annotations
 

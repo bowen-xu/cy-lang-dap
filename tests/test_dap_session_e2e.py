@@ -1,4 +1,4 @@
-"""Cy DAP 清单净化单测与驱动真实 ``cyc build -g`` + ``lldb-dap`` 的端到端调试会话测试。"""
+"""Manifest purification unit tests and end-to-end ``cyc build -g`` + ``lldb-dap`` tests."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ from cy_lang_dap.launcher import LLDB_CLEAR_SEQUENCE, inject_no_redirect_stdio_f
 
 
 class _DapTestClient:
-    """驱动 ``python -m cy_lang_dap --stdio`` 子进程的轻量测试客户端。"""
+    """Lightweight test client driving a ``python -m cy_lang_dap --stdio`` subprocess."""
 
     proc: subprocess.Popen[bytes]
     _seq: int
@@ -221,7 +221,7 @@ class _DapTestClient:
 
 
 def test_inject_no_redirect_stdio_flag_preserves_explicit_stdio() -> None:
-    """验证 ``inject_no_redirect_stdio_flag`` 仅在未指定 ``--stdio`` 时注入 ``--stdio ::``。"""
+    """Verify ``inject_no_redirect_stdio_flag`` injects ``--stdio ::`` only when absent."""
 
     raw = [
         "/opt/homebrew/opt/llvm/bin/lldb-dap",
@@ -254,7 +254,7 @@ def test_inject_no_redirect_stdio_flag_preserves_explicit_stdio() -> None:
 
 
 def test_manifest_purification_rules(tmp_path: Path) -> None:
-    """验证栈帧隐藏、函数可读名还原、隐藏变量过滤与 DWARF 类型净化规则。"""
+    """Verify frame hiding, readable function names, hidden-var filtering, and type cleanup."""
 
     manifest_file = tmp_path / "app.cy-debug.json"
     _ = manifest_file.write_text(
@@ -314,7 +314,7 @@ def test_manifest_purification_rules(tmp_path: Path) -> None:
 
 
 def test_launch_compile_error_terminates_cleanly(tmp_path: Path) -> None:
-    """当目标 ``.cy`` 存在编译错误时，``launch`` 应输出清晰诊断并优雅终止。"""
+    """When the target ``.cy`` fails to compile, ``launch`` reports errors and exits cleanly."""
 
     bad_cy = tmp_path / "broken.cy"
     _ = bad_cy.write_text("def main() -> int64:\n    return unknown_var\n", encoding="utf-8")
@@ -373,7 +373,7 @@ def _ptrace_blocked(err_text: str) -> bool:
 
 
 def test_e2e_dap_variables_watch_stepping_and_containers(tmp_path: Path) -> None:
-    """端到端驱动真实 ``cy-lang-dap`` 会话：验证栈净化、变量树展开、Watch 求值与单步。"""
+    """End-to-end ``cy-lang-dap`` session: stack cleanup, variables, Watch, and stepping."""
 
     demo_cy = tmp_path / "debug_target.cy"
     _ = demo_cy.write_text(
@@ -444,7 +444,7 @@ def main() -> int64:
                 return
             raise AssertionError(f"launch failed: {launch_resp}")
 
-        # 第 1 次命中断点：Point.shifted 第 11 行 (return nx)
+        # 1st breakpoint hit: Point.shifted line 11 (return nx).
         stopped1 = client.wait_event("stopped")
         tid = int(cast(dict[str, object], stopped1["body"])["threadId"])  # pyright: ignore[reportArgumentType]
 
@@ -482,7 +482,7 @@ def main() -> int64:
         assert "self" in vars1 and vars1["self"]["type"] == "Point"
         assert not any(k.startswith(("__dbg_", "__cy_")) for k in vars1)
 
-        # Watch 求值 self.x 与 nx + 1
+        # Watch evaluation of self.x and nx + 1.
         eval_self_x = client.request(
             "evaluate",
             {"expression": "self.x", "frameId": top_fid1, "context": "watch"},
@@ -490,14 +490,14 @@ def main() -> int64:
         assert eval_self_x["success"] is True
         assert cast(dict[str, object], eval_self_x["body"])["result"] == "5"
 
-        # setVariable 动态改值 nx = 15
+        # Dynamically modify nx = 15 via setVariable.
         set_resp = client.request(
             "setVariable",
             {"variablesReference": locals_ref1, "name": "nx", "value": "15"},
         )
         assert set_resp["success"] is True
 
-        # 继续运行至第 2 个断点：inspect_all 第 22 行 (final_sum = res + nums[1])
+        # Continue to 2nd breakpoint: inspect_all line 22 (final_sum = res + nums[1]).
         _ = client.request("continue", {"threadId": tid})
         _ = client.wait_event("stopped")
 
@@ -533,10 +533,10 @@ def main() -> int64:
         assert vars2["scores"]["type"] == "dict[str, int64]"
         assert vars2["choice"]["type"] == "variant[int64, str]"
         assert "'branch-ok'" in str(vars2["choice"]["value"])
-        # 因为在 shifted 中将 nx 改为 15，res 应为 15！
+        # Because nx was changed to 15 in shifted, res should be 15.
         assert vars2["res"]["value"] == "15"
 
-        # 展开 list[int64] 的树状子节点
+        # Expand synthetic children of list[int64].
         nums_children = cast(
             list[dict[str, object]],
             cast(
@@ -549,7 +549,7 @@ def main() -> int64:
         )
         assert [str(c["value"]) for c in nums_children] == ["10", "20", "30"]
 
-        # Watch 表达式：属性访问、容器下标、负下标、dict 键下标与 len()
+        # Watch expressions: attribute access, indexing, negative index, dict lookup, and len().
         for expr, expected in (
             ("pt.y", "15"),
             ("nums[1]", "20"),
@@ -565,7 +565,7 @@ def main() -> int64:
             assert ev_res["success"] is True, f"Watch {expr} failed: {ev_res}"
             assert cast(dict[str, object], ev_res["body"])["result"] == expected
 
-        # 单步 next：应干净停在第 23 行 (return final_sum)，不跳进合成 RAII 清理代码
+        # Step next: stop cleanly at line 23 (return final_sum) without entering RAII cleanup.
         _ = client.request("next", {"threadId": tid})
         _ = client.wait_event("stopped")
         st3 = client.request("stackTrace", {"threadId": tid})
@@ -580,7 +580,7 @@ def main() -> int64:
 
 
 def test_e2e_dap_raised_and_uncaught_exception_breakpoints(tmp_path: Path) -> None:
-    """验证 Python 风格 ``Uncaught`` 与 ``Raised`` 异常断点及 ``exceptionInfo``。"""
+    """Verify Python-style ``Uncaught`` and ``Raised`` exception breakpoints and info."""
 
     exc_cy = tmp_path / "exc_target.cy"
     _ = exc_cy.write_text(
@@ -600,7 +600,7 @@ def main() -> int64:
         encoding="utf-8",
     )
 
-    # 场景 1：仅勾选 uncaught（默认） -> 跳过 caught-safely，精准停在 fatal-uncaught！
+    # Case 1: uncaught only (default) -> skip caught-safely and stop at fatal-uncaught.
     client1 = _DapTestClient()
     try:
         _ = client1.request("initialize", {"adapterID": "cy"})
@@ -631,7 +631,7 @@ def main() -> int64:
     finally:
         client1.close()
 
-    # 场景 2：勾选 raised -> 第一次 raise ValueError("caught-safely") 立即停在 risky 第 2 行！
+    # Case 2: raised enabled -> stop immediately on first raise ValueError("caught-safely").
     client2 = _DapTestClient()
     try:
         _ = client2.request("initialize", {"adapterID": "cy"})
@@ -656,7 +656,7 @@ def main() -> int64:
 
         st2 = client2.request("stackTrace", {"threadId": tid2})
         frames2 = cast(list[dict[str, object]], cast(dict[str, object], st2["body"])["stackFrames"])
-        # cy_throw 已被隐藏，栈顶直接是用户源码 risky 第 2 行！
+        # cy_throw is hidden; top of stack is directly user code risky line 2.
         assert frames2[0]["name"] == "risky"
         assert frames2[0]["line"] == 2
 
@@ -669,7 +669,7 @@ def main() -> int64:
 
 
 def test_e2e_vscode_integrated_terminal_handshake_and_breakpoint(tmp_path: Path) -> None:
-    """模拟 VS Code 默认 ``integratedTerminal`` (``runInTerminal``) 握手顺序并验证断点命中。"""
+    """Simulate VS Code ``integratedTerminal`` (``runInTerminal``) handshake and breakpoint hit."""
 
     demo_cy = tmp_path / "term_bp.cy"
     _ = demo_cy.write_text(
@@ -696,7 +696,7 @@ def main() -> int64:
         )
         assert init_resp["success"] is True
 
-        # 严格复刻 VS Code 真实发包顺序：launch 先发，随后发 setBreakpoints 与 configurationDone
+        # Match VS Code's real order: launch first, then setBreakpoints and configurationDone.
         launch_seq = client.send(
             "launch",
             {
@@ -745,7 +745,7 @@ def main() -> int64:
 def test_e2e_integrated_terminal_pty_strips_lldb_clear_and_preserves_history(
     tmp_path: Path,
 ) -> None:
-    """验证标准 ``runInTerminal`` 在真实 PTY + ``TERM=xterm-256color`` 下剥离清屏并保留历史输出。"""
+    """Verify ``runInTerminal`` strips screen clear and keeps history on xterm-256color PTY."""
 
     demo_cy = tmp_path / "pty_term.cy"
     _ = demo_cy.write_text(
@@ -799,7 +799,7 @@ def main() -> int64:
         assert sbody["reason"] == "breakpoint"
         tid = int(cast(int, sbody["threadId"]))
 
-        # 确认 lldb-dap 内部的 capabilities 与 module 事件绝不泄漏到前端
+        # Confirm lldb-dap internal capabilities and module events never leak to the frontend.
         leaked_names = {str(e.get("event")) for e in client.all_events}
         assert "capabilities" not in leaked_names
         assert "module" not in leaked_names
@@ -809,7 +809,7 @@ def main() -> int64:
         assert proc_body["startMethod"] == "launch"
         assert proc_body["name"] == "pty_term.cy"
 
-        # 继续运行使程序在 PTY 终端打印 55 并退出，断言清屏控制序列被彻底剥离！
+        # Continue so target prints 55 on PTY and exits; assert screen-clear sequences are stripped.
         _ = client.request("continue", {"threadId": tid})
         _ = client.wait_event("terminated", timeout=5.0)
         exit_rc = client.terminal_children[0].wait(timeout=3.0)
@@ -824,7 +824,7 @@ def main() -> int64:
 
 
 def test_e2e_conditional_breakpoint_restart_and_completions(tmp_path: Path) -> None:
-    """验证 Cy 条件断点、断点态 Restart（修改源码重编译重进断点）及控制台补全。"""
+    """Verify Cy conditional breakpoints, paused Restart (rebuild + re-hit), and completions."""
 
     loop_cy = tmp_path / "loop_restart.cy"
     _ = loop_cy.write_text(
@@ -841,7 +841,7 @@ def main() -> int64:
         encoding="utf-8",
     )
 
-    # 第 1 次会话：测试 Cy 语法条件断点 `i == 5 and flag == True` + Stop 终止 + completions
+    # Session 1: test Cy conditional breakpoint `i == 5 and flag == True`, Stop, and completions.
     client1 = _DapTestClient()
     try:
         init1 = client1.request(
@@ -861,7 +861,7 @@ def main() -> int64:
             },
         )
         _ = client1.wait_event("initialized")
-        # 在函数列表/指令断点等可选 VS Code 请求上也不应报错
+        # Optional VS Code requests like function/instruction breakpoints should not fail.
         assert client1.request("setFunctionBreakpoints", {"breakpoints": []})["success"] is True
         assert client1.request("loadedSources", {})["success"] is True
 
@@ -905,7 +905,7 @@ def main() -> int64:
         ]
         assert "acc" in labels
 
-        # 模拟 VS Code 点击 Restart 的第 1 步：在暂停态发送 disconnect(restart=True)
+        # Simulate VS Code Restart step 1: send disconnect(restart=True) while paused.
         child1 = client1.terminal_children[0]
         disc1 = client1.request("disconnect", {"restart": True, "terminateDebuggee": True})
         assert disc1["success"] is True
@@ -913,7 +913,7 @@ def main() -> int64:
     finally:
         client1.close()
 
-    # 模拟用户在 Restart 前把步长从 +10 改成 +100，随后 VS Code 拉起第 2 次会话自动增量重编译
+    # Simulate editing step from +10 to +100 before Restart; session 2 rebuilds incrementally.
     _ = loop_cy.write_text(
         loop_cy.read_text(encoding="utf-8").replace("acc + 10", "acc + 100"),
         encoding="utf-8",
@@ -958,7 +958,7 @@ def main() -> int64:
         eval_acc = client2.request("evaluate", {"expression": "acc", "frameId": fid2})
         assert cast(dict[str, object], eval_acc["body"])["result"] == "800"
 
-        # 同时验证哪怕有客户端显式发 terminate，也能立刻强杀进程并发出 terminated 事件
+        # Also verify explicit terminate kills the target immediately and emits terminated.
         child2 = client2.terminal_children[0]
         term_resp = client2.request("terminate", {})
         assert term_resp["success"] is True
@@ -969,7 +969,7 @@ def main() -> int64:
 
 
 def test_e2e_pause_reports_pause_reason_without_exception_banner(tmp_path: Path) -> None:
-    """验证运行中点击 Pause 时 ``stopped.reason`` 为 ``pause`` 且不弹假异常框。"""
+    """Verify Pause during execution yields ``stopped.reason == 'pause'`` with no fake exception."""
 
     spin_cy = tmp_path / "spin_pause.cy"
     _ = spin_cy.write_text(

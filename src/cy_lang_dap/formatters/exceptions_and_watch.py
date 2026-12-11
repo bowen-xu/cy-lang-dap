@@ -1,4 +1,4 @@
-"""Python 风格异常断点拦截（``cy_throw`` / ``cy_terminate``）与零副作用 Cy Watch 表达式求值器。"""
+"""Python-style exception interception (``cy_throw`` / ``cy_terminate``) and Cy Watch evaluator."""
 
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ def configure_session(
     break_on_uncaught: bool = True,
     callback_module: str = "lldb_formatters",
 ) -> None:
-    """加载 ``.cy-debug.json`` 并在当前 LLDB target 上安装 Cy 异常拦截钩子。"""
+    """Load ``.cy-debug.json`` and install Cy exception hooks on the current LLDB target."""
 
     path = Path(manifest_path)
     if path.is_file():
@@ -86,7 +86,7 @@ def set_exception_filters(
     *,
     callback_module: str = "lldb_formatters",
 ) -> None:
-    """动态更新 ``Raised Exceptions`` 与 ``Uncaught Exceptions`` 断点启用状态。"""
+    """Dynamically update ``Raised Exceptions`` and ``Uncaught Exceptions`` breakpoint states."""
 
     SESSION_STATE["break_on_raised"] = bool(break_on_raised)
     SESSION_STATE["break_on_uncaught"] = bool(break_on_uncaught)
@@ -113,7 +113,7 @@ def set_exception_filters(
     else:
         bp = getattr_call(target, "FindBreakpointByID", throw_bp_id)
     if bp is not None and bool(getattr_call(bp, "IsValid")):
-        # 只要开启了 raised 或 uncaught 之一，就保持 cy_throw 探针激活以捕获异常对象元数据。
+        # Keep the cy_throw probe active whenever raised or uncaught is enabled to capture metadata.
         _ = getattr_call(bp, "SetEnabled", bool(break_on_raised or break_on_uncaught))
 
     term_ids = cast(list[int], SESSION_STATE.get("terminate_bp_ids") or [])
@@ -133,7 +133,7 @@ def set_exception_filters(
 
 
 def on_cy_throw_hit(frame: object, _bp_loc: object, _internal_dict: object) -> bool:
-    """在 ``cy_throw(cy_eh_exception_object*)`` 入口提取异常类型与消息，按过滤器决定是否停住。"""
+    """Extract exception type/message at ``cy_throw`` entry and decide whether to stop."""
 
     reg = getattr_call(frame, "FindRegister", "arg1")
     if reg is None or not bool(getattr_call(reg, "IsValid")):
@@ -163,7 +163,7 @@ def on_cy_throw_hit(frame: object, _bp_loc: object, _internal_dict: object) -> b
 
 
 def inspect_exception_json() -> str:
-    """返回最近一次拦截到的 Cy 异常 JSON 标记串；若未捕获到 Cy 异常则显式标记 ``found=False``。"""
+    """Return the latest intercepted Cy exception as a JSON marker line (or ``found=False``)."""
 
     recorded = SESSION_STATE.get("last_exception")
     if not isinstance(recorded, Mapping):
@@ -174,7 +174,7 @@ def inspect_exception_json() -> str:
 
 
 class _CyEvalValue:
-    """表示 Cy Watch 求值过程中的中间值（既可包装 ``SBValue``，也可包装 Python 标量）。"""
+    """Intermediate value during Cy Watch evaluation (wrapping an ``SBValue`` or Python scalar)."""
 
     sbvalue: object | None
     scalar: object
@@ -454,7 +454,7 @@ def _eval_ast(node: ast.AST, frame: object) -> _CyEvalValue:
 
 
 def eval_watch_json(expression: str) -> str:
-    """在当前选中 ``lldb.frame`` 上只读求值 Cy 表达式，返回 JSON 标记行。"""
+    """Evaluate a read-only Cy expression on the selected ``lldb.frame`` and return JSON."""
 
     if LLDB_MODULE is None:
         return "__CY_EVAL__:" + json.dumps({"ok": False, "error": "LLDB runtime unavailable"})

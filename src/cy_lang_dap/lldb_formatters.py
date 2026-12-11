@@ -1,4 +1,4 @@
-"""供 ``lldb-dap`` 脚本导入的格式化器门面（委托至 ``formatters`` 子包）。"""
+"""Formatter facade imported by ``lldb-dap`` scripts (delegating to ``formatters``)."""
 
 from __future__ import annotations
 
@@ -53,6 +53,6 @@ __all__: list[str] = [
 
 
 def __lldb_init_module(debugger: object, _internal_dict: object) -> None:
-    """在 LLDB 导入本脚本时自动注册并启用全部 Cy 类型摘要与树状展开器。"""
+    """Register and enable all Cy type summaries and synthetic children when loaded by LLDB."""
 
     register_cy_formatters(debugger, __name__)

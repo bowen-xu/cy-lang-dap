@@ -1,4 +1,4 @@
-"""加载 ``.cy-debug.json`` 调试侧车清单并提供栈帧、变量与类型名净化映射。"""
+"""Load ``.cy-debug.json`` sidecar manifests and map stack frames, variables, and types."""
 
 from __future__ import annotations
 
@@ -63,7 +63,7 @@ _CY_CONTAINER_RE: Final[re.Pattern[str]] = re.compile(
 
 
 def normalize_abi_symbol(raw_name: str) -> str:
-    """剥离 LLDB 帧名中的模块反引号前缀、尾随参数签名与 macOS 前导下划线。"""
+    """Strip module backtick prefixes, trailing parameter signatures, and macOS leading ``_``."""
 
     name = raw_name.strip()
     if "`" in name:
@@ -76,7 +76,7 @@ def normalize_abi_symbol(raw_name: str) -> str:
 
 
 def is_hidden_runtime_symbol(raw_name: str) -> bool:
-    """判断底层栈帧符号是否属于应当对 Cy 用户隐藏的 C/C++/运行时内部帧。"""
+    """Return whether a low-level frame symbol is C/C++/runtime boilerplate to hide from users."""
 
     sym = normalize_abi_symbol(raw_name)
     stripped = sym[1:] if sym.startswith("_") and not sym.startswith("__cy_") else sym
@@ -89,7 +89,7 @@ def is_hidden_runtime_symbol(raw_name: str) -> bool:
 
 
 def is_hidden_variable_name(name: str) -> bool:
-    """判断局部变量或全局变量名是否属于编译器合成临时量。"""
+    """Return whether a local or global variable name is a compiler-synthesized temporary."""
 
     clean = name.strip()
     if not clean:
@@ -100,7 +100,7 @@ def is_hidden_variable_name(name: str) -> bool:
 
 
 def clean_dwarf_type_to_cy(raw_type: str) -> str:
-    """在缺少精确局部变量表命中时，将 DWARF 类型拼写还原为纯正 Cy 类型名。"""
+    """Fallback mapping from DWARF type spellings to Cy type names when locals metadata misses."""
 
     text = raw_type.strip()
     if not text:
@@ -147,7 +147,7 @@ def clean_dwarf_type_to_cy(raw_type: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class FieldDebugMeta:
-    """描述 class 实例的单个字段名称与 Cy 类型。"""
+    """Describe a single field name and Cy type of a class instance."""
 
     name: str
     cy_type: str
@@ -155,7 +155,7 @@ class FieldDebugMeta:
 
 @dataclass(frozen=True, slots=True)
 class ClassDebugMeta:
-    """描述单个 Cy class 的继承链与有序字段。"""
+    """Describe the inheritance chain and ordered fields of a Cy class."""
 
     name: str
     bases: tuple[str, ...]
@@ -164,7 +164,7 @@ class ClassDebugMeta:
 
 @dataclass(frozen=True, slots=True)
 class GlobalDebugMeta:
-    """描述单个模块级全局变量。"""
+    """Describe a single module-level global variable."""
 
     name: str
     symbol: str
@@ -173,7 +173,7 @@ class GlobalDebugMeta:
 
 @dataclass(frozen=True, slots=True)
 class FunctionDebugMeta:
-    """描述单个已编译 Cy 函数的调试映射信息。"""
+    """Describe debug mapping metadata for a single compiled Cy function."""
 
     abi_name: str
     display_name: str
@@ -189,7 +189,7 @@ class FunctionDebugMeta:
 
 @dataclass(frozen=True, slots=True)
 class LoadedDebugManifest:
-    """提供对 ``.cy-debug.json`` 的高速内存查询视图。"""
+    """Fast in-memory query view over a ``.cy-debug.json`` sidecar manifest."""
 
     manifest_path: Path | None
     entry_source_path: str
@@ -202,7 +202,7 @@ class LoadedDebugManifest:
 
     @classmethod
     def empty(cls, entry_source_path: str = "") -> LoadedDebugManifest:
-        """返回空清单兜底实例。"""
+        """Return an empty fallback manifest instance."""
 
         return cls(
             manifest_path=None,
@@ -216,7 +216,7 @@ class LoadedDebugManifest:
         )
 
     def lookup_function(self, raw_frame_name: str) -> FunctionDebugMeta | None:
-        """按原始 LLDB 栈帧符号查找对应的 ``FunctionDebugMeta``。"""
+        """Look up ``FunctionDebugMeta`` by raw LLDB stack frame symbol name."""
 
         sym = normalize_abi_symbol(raw_frame_name)
         direct = self.functions_by_abi.get(sym)
@@ -231,7 +231,7 @@ class LoadedDebugManifest:
         raw_frame_name: str,
         source_path: str | None,
     ) -> tuple[str, bool]:
-        """返回 ``(净化后的显示函数名, 是否应当隐藏该栈帧)``。"""
+        """Return ``(purified_display_name, should_hide_frame)``."""
 
         if is_hidden_runtime_symbol(raw_frame_name):
             return (normalize_abi_symbol(raw_frame_name), True)
@@ -241,7 +241,7 @@ class LoadedDebugManifest:
         sym = normalize_abi_symbol(raw_frame_name)
         if sym.startswith("__cy_") or sym.startswith("___cy_"):
             return (sym, True)
-        # 若没有关联到任何 .cy 源文件且不在用户函数清单中，默认作为底层入口/系统帧隐藏。
+        # Hide frames with no .cy source and not in the user manifest as runtime/entry frames.
         if not source_path or not source_path.endswith(".cy"):
             return (sym, True)
         return (sym, False)
@@ -254,7 +254,7 @@ class LoadedDebugManifest:
         *,
         is_global: bool = False,
     ) -> str:
-        """结合当前函数局部变量表与 DWARF 类型返回变量的源码级 Cy 类型名。"""
+        """Return the source-level Cy type name using function locals metadata and DWARF type."""
 
         if is_global:
             g_meta = self.globals_by_name.get(var_name) or self.globals_by_symbol.get(
@@ -270,7 +270,7 @@ class LoadedDebugManifest:
 
 
 def load_debug_manifest(manifest_path: Path) -> LoadedDebugManifest:
-    """从磁盘读取并解析 ``.cy-debug.json`` 侧车文件。"""
+    """Read and parse a ``.cy-debug.json`` sidecar file from disk."""
 
     raw = cast(
         dict[str, object],

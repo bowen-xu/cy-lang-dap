@@ -1,4 +1,4 @@
-"""Cy 原生类型 LLDB 格式化器、异常钩子与 Watch 求值子包。"""
+"""LLDB formatters, exception hooks, and Watch evaluator subpackage for Cy types."""
 
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ __all__: list[str] = [
 
 
 def register_cy_formatters(debugger: object, module_name: str) -> None:
-    """向给定 ``SBDebugger`` 注册并启用 ``cy`` 类别下的全部摘要与树状展开器。"""
+    """Register and enable all ``cy``-category summaries and synthetic providers on a debugger."""
 
     m = module_name
     commands = (

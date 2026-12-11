@@ -1,4 +1,4 @@
-"""管理幕后 ``lldb-dap`` 子进程的全双工消息桥接、会话同步与 Cy Watch 调度。"""
+"""Full-duplex message bridge, session sync, and Cy Watch dispatch for ``lldb-dap``."""
 
 from __future__ import annotations
 
@@ -38,14 +38,14 @@ __all__: list[str] = ["LldbDapSessionBridge"]
 
 @dataclass(slots=True)
 class _PendingBackendCall:
-    """等待 ``lldb-dap`` 响应的同步调用槽。"""
+    """Synchronous call slot awaiting a response from ``lldb-dap``."""
 
     done: threading.Event
     response: dict[str, object] | None = None
 
 
 class LldbDapSessionBridge:
-    """封装幕后 ``lldb-dap`` 进程，对上层暴露纯粹的 Cy 语义化调试会话操作。"""
+    """Wrap the backend ``lldb-dap`` process and expose Cy-level debug session operations."""
 
     _process: subprocess.Popen[bytes]
     _manifest: LoadedDebugManifest
@@ -142,7 +142,7 @@ class LldbDapSessionBridge:
         break_on_uncaught: bool,
         on_launch_response: Callable[[dict[str, object]], None],
     ) -> bool:
-        """驱动 ``lldb-dap`` 完成初始化、目标启动请求与内置格式化器注册。"""
+        """Drive ``lldb-dap`` through initialization, target launch, and formatter registration."""
 
         self._source_program_path = str(source_program_path.resolve())
         self._launch_cwd = cwd
@@ -198,7 +198,7 @@ class LldbDapSessionBridge:
         arguments: Mapping[str, object],
         tentative_ids: list[int],
     ) -> None:
-        """向已就绪的 ``lldb-dap`` 重放缓存断点，建立断点 ID 映射并向客户端推送更新事件。"""
+        """Replay cached breakpoints to ``lldb-dap``, map IDs, and emit update events."""
 
         patched = translate_cy_breakpoint_arguments(arguments)
         bp_resp = self.call_backend("setBreakpoints", patched)
@@ -227,7 +227,7 @@ class LldbDapSessionBridge:
                 )
 
     def send_configuration_done(self) -> dict[str, object]:
-        """向 ``lldb-dap`` 同步发送 ``configurationDone``。"""
+        """Send ``configurationDone`` synchronously to ``lldb-dap``."""
 
         return self.call_backend("configurationDone", {})
 
@@ -235,12 +235,12 @@ class LldbDapSessionBridge:
         self,
         on_response: Callable[[dict[str, object]], None],
     ) -> None:
-        """异步向 ``lldb-dap`` 发送 ``configurationDone``，避免阻塞外层读取循环。"""
+        """Send ``configurationDone`` asynchronously to avoid blocking the outer read loop."""
 
         self.send_backend_async("configurationDone", {}, on_response)
 
     def set_breakpoints(self, arguments: Mapping[str, object]) -> dict[str, object]:
-        """在活跃会话上同步更新源文件断点（自动转译 Cy 条件表达式）。"""
+        """Update source breakpoints on the active session (translating Cy conditions)."""
 
         return self.call_backend(
             "setBreakpoints",
@@ -248,7 +248,7 @@ class LldbDapSessionBridge:
         )
 
     def request_pause(self, arguments: Mapping[str, object]) -> dict[str, object]:
-        """标记用户主动点击了 Pause 并向 ``lldb-dap`` 发送暂停请求。"""
+        """Record a user-initiated Pause and forward the pause request to ``lldb-dap``."""
 
         with self._state_lock:
             self._pause_pending = True
@@ -259,13 +259,13 @@ class LldbDapSessionBridge:
         return resp
 
     def clear_pause_pending(self) -> None:
-        """在恢复执行（``continue`` / 单步）前清理待消费的暂停标记。"""
+        """Clear any pending pause marker before resuming (``continue`` / stepping)."""
 
         with self._state_lock:
             self._pause_pending = False
 
     def completions(self, arguments: Mapping[str, object]) -> dict[str, object]:
-        """返回 Debug Console 表达式输入的变量补全列表。"""
+        """Return variable completion candidates for Debug Console input."""
 
         text = str(arguments.get("text", ""))
         targets = build_debug_console_completions(
@@ -280,7 +280,7 @@ class LldbDapSessionBridge:
         *,
         emit_terminated_event: bool = False,
     ) -> dict[str, object]:
-        """断开调试并确保暂停在断点或终端中的被调试目标进程被立即终止。"""
+        """Disconnect debugging and ensure any paused or terminal-hosted target is terminated."""
 
         disc_args = dict(arguments)
         if disc_args.get("terminateDebuggee") is not False:
@@ -314,7 +314,7 @@ class LldbDapSessionBridge:
         break_on_raised: bool,
         break_on_uncaught: bool,
     ) -> None:
-        """在活跃会话上动态切换 ``Raised / Uncaught Exceptions`` 拦截状态。"""
+        """Toggle ``Raised / Uncaught Exceptions`` interception on the active session."""
 
         _ = self._run_repl_script(
             f"lldb_formatters.set_exception_filters({break_on_raised!r}, "
@@ -323,7 +323,7 @@ class LldbDapSessionBridge:
         )
 
     def purified_stack_trace(self, arguments: Mapping[str, object]) -> dict[str, object]:
-        """获取并净化调用栈：还原 Cy 可读函数名，过滤底层 C/C++/EH 运行时帧。"""
+        """Fetch and purify the call stack: restore Cy names and hide C/C++/EH runtime frames."""
 
         query_args = dict(arguments)
         requested_start = int(cast(int, arguments.get("startFrame", 0) or 0))
@@ -358,7 +358,7 @@ class LldbDapSessionBridge:
         }
 
     def purified_scopes(self, arguments: Mapping[str, object]) -> dict[str, object]:
-        """仅保留 ``Locals`` 与 ``Globals`` 两个纯净作用域，隐藏底层 CPU 寄存器面板。"""
+        """Keep only ``Locals`` and ``Globals`` scopes, hiding the CPU registers panel."""
 
         frame_id = int(cast(int, arguments.get("frameId", 0) or 0))
         resp = self.call_backend("scopes", arguments)
@@ -380,7 +380,7 @@ class LldbDapSessionBridge:
         return {"success": True, "body": {"scopes": clean_scopes}}
 
     def purified_variables(self, arguments: Mapping[str, object]) -> dict[str, object]:
-        """过滤编译器合成槽，并将变量类型与布尔字面量统一转换为纯正 Cy 表示。"""
+        """Filter compiler temporaries and normalize types and booleans to Cy formatting."""
 
         var_ref = int(cast(int, arguments.get("variablesReference", 0) or 0))
         with self._state_lock:
@@ -413,7 +413,7 @@ class LldbDapSessionBridge:
         return {"success": True, "body": {"variables": clean_vars}}
 
     def set_variable(self, arguments: Mapping[str, object]) -> dict[str, object]:
-        """支持修改标量局部变量值并返回净化后的 Cy 值与类型。"""
+        """Modify a scalar local variable and return its purified Cy value and type."""
 
         patched = dict(arguments)
         raw_val = str(patched.get("value", "")).strip()
@@ -435,7 +435,7 @@ class LldbDapSessionBridge:
         return resp
 
     def exception_info(self) -> dict[str, object]:
-        """返回最近一次触发断点的 Cy 异常类型与消息详情。"""
+        """Return the Cy exception type and message details from the latest exception stop."""
 
         out = self._run_repl_script(
             "print(lldb_formatters.inspect_exception_json())",
@@ -467,7 +467,7 @@ class LldbDapSessionBridge:
         }
 
     def evaluate_cy_expression(self, arguments: Mapping[str, object]) -> dict[str, object]:
-        """在指定栈帧上安全求值 Cy Watch / Hover / Debug Console 表达式。"""
+        """Safely evaluate a Cy Watch / Hover / Debug Console expression on a given frame."""
 
         expr = str(arguments.get("expression", "")).strip()
         raw_fid = arguments.get("frameId")
@@ -507,7 +507,7 @@ class LldbDapSessionBridge:
         backend_request_seq: int,
         client_response: Mapping[str, object],
     ) -> None:
-        """将 VS Code 对 ``runInTerminal`` 等反向请求的响应回传给 ``lldb-dap``。"""
+        """Forward VS Code's reverse-request response (e.g. ``runInTerminal``) to ``lldb-dap``."""
 
         payload: dict[str, object] = {
             "seq": self._allocate_backend_seq(),
@@ -529,7 +529,7 @@ class LldbDapSessionBridge:
         *,
         timeout: float = 15.0,
     ) -> dict[str, object]:
-        """向 ``lldb-dap`` 发送请求并同步等待其响应。"""
+        """Send a request to ``lldb-dap`` and block until its response arrives."""
 
         slot = _PendingBackendCall(done=threading.Event())
         seq = self._allocate_backend_seq()
@@ -557,7 +557,7 @@ class LldbDapSessionBridge:
         arguments: Mapping[str, object],
         on_response: Callable[[dict[str, object]], None],
     ) -> None:
-        """向 ``lldb-dap`` 发送异步请求并在收到响应时触发回调。"""
+        """Send an asynchronous request to ``lldb-dap`` and invoke a callback on reply."""
 
         seq = self._allocate_backend_seq()
         with self._state_lock:
@@ -572,7 +572,7 @@ class LldbDapSessionBridge:
         )
 
     def close(self) -> None:
-        """优雅终止幕后 ``lldb-dap`` 子进程并唤醒所有挂起调用。"""
+        """Gracefully terminate the backend ``lldb-dap`` process and wake pending callers."""
 
         with self._state_lock:
             if self._closed:
@@ -683,8 +683,8 @@ class LldbDapSessionBridge:
                 else {}
             )
             if event_name in ("capabilities", "module"):
-                # 严禁将 lldb-dap 内部的 capabilities（如 supportsRestartRequest/C++ 异常过滤器）
-                # 或数百条系统动态库 module 事件透传给前端污染 Cy 调试会话状态。
+                # Never leak lldb-dap internal capabilities (e.g. supportsRestartRequest / C++
+                # exception filters) or hundreds of system dylib module events to the frontend.
                 continue
             if event_name == "output":
                 category = str(body.get("category", "console"))
@@ -763,9 +763,9 @@ class LldbDapSessionBridge:
                         self._source_program_path,
                         *self._program_args,
                     ]
-                    # 与 debugpy/adapter/launchers.py 一致：环境变量经启动描述文件注入，
-                    # 向 VS Code 标准 runInTerminal 传空字典 `{}`，触发 VS Code 生成
-                    # `/usr/bin/env <python> .../launcher.py <token> -- <file.cy>` 整洁命令行。
+                    # Match debugpy/adapter/launchers.py: pass env via the launch descriptor file
+                    # and send `{}` in VS Code's runInTerminal so VS Code renders a clean
+                    # `/usr/bin/env <python> .../launcher.py <token> -- <file.cy>` command line.
                     args["env"] = {}
                 except OSError:
                     args["env"] = merged_env

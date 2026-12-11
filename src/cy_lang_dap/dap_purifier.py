@@ -1,4 +1,4 @@
-"""负责将 ``lldb-dap`` 原始调用栈、作用域与变量条目净化为纯正 Cy 调试视图的无状态转换层。"""
+"""Stateless translation layer purifying raw ``lldb-dap`` stack, scope, and variable views."""
 
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ def purify_stack_frames_payload(
     requested_start: int,
     requested_levels: int,
 ) -> tuple[list[dict[str, object]], int, dict[int, str]]:
-    """过滤底层运行时栈帧并还原 Cy 可读函数名，同时提取 ``frame_id -> raw_name`` 映射。"""
+    """Filter runtime frames, restore readable Cy names, and build ``frame_id -> raw_name``."""
 
     visible_frames: list[dict[str, object]] = []
     fallback_frame: dict[str, object] | None = None
@@ -93,7 +93,7 @@ def purify_scopes_payload(
     raw_scopes: Sequence[object],
     frame_id: int,
 ) -> tuple[list[dict[str, object]], dict[int, tuple[int, bool]]]:
-    """仅保留 ``Locals`` 与 ``Globals`` 两个干净作用域，隐藏 CPU ``Registers`` 组。"""
+    """Keep only ``Locals`` and ``Globals`` scopes, hiding the CPU ``Registers`` group."""
 
     clean_scopes: list[dict[str, object]] = []
     recorded_scope_meta: dict[int, tuple[int, bool]] = {}
@@ -127,7 +127,7 @@ def purify_variables_payload(
     is_top_scope: bool,
     is_global_scope: bool,
 ) -> list[dict[str, object]]:
-    """过滤编译器合成临时变量，并将 DWARF 类型与布尔/指针展示格式转换为纯正 Cy 表示。"""
+    """Filter compiler temporaries and format DWARF types and values as Cy representations."""
 
     clean_vars: list[dict[str, object]] = []
     for item in raw_vars:
@@ -169,7 +169,7 @@ def purify_variables_payload(
 
 
 def normalize_cy_display_value(raw_value: str, cy_type: str) -> str:
-    """将底层 C 标量字面量或冗余指针头部转换为干净的 Cy 值文本。"""
+    """Convert low-level C scalar literals or noisy pointer prefixes to clean Cy value text."""
 
     val = raw_value.strip()
     if cy_type == "bool":
@@ -185,7 +185,7 @@ def normalize_cy_display_value(raw_value: str, cy_type: str) -> str:
 
 
 def extract_tagged_json(output: str, prefix: str) -> dict[str, object] | None:
-    """从 ``lldb-dap`` REPL 执行输出中提取指定前缀标记的 JSON 载荷。"""
+    """Extract a JSON payload marked with a prefix from ``lldb-dap`` REPL output."""
 
     for line in output.splitlines():
         idx = line.find(prefix)
@@ -201,7 +201,7 @@ def extract_tagged_json(output: str, prefix: str) -> dict[str, object] | None:
 
 
 def is_noisy_lldb_console_output(category: str, text: str) -> bool:
-    """判断 ``output`` 事件是否属于应当屏蔽的 ``lldb-dap`` 内部控制台提示噪音。"""
+    """Return whether an ``output`` event is internal ``lldb-dap`` console noise to suppress."""
 
     if category != "console":
         return False
@@ -214,7 +214,7 @@ def is_noisy_lldb_console_output(category: str, text: str) -> bool:
 
 
 def translate_cy_condition_to_lldb(condition: str) -> str:
-    """将断点条件中的 Cy 布尔/逻辑关键字安全转译为 LLDB C 表达式词法（不破坏字符串字面量）。"""
+    """Translate Cy boolean/logical keywords in breakpoint conditions to LLDB C syntax safely."""
 
     src = condition.strip()
     if not src:
@@ -251,7 +251,7 @@ def translate_cy_condition_to_lldb(condition: str) -> str:
 
 
 def translate_cy_breakpoint_arguments(arguments: Mapping[str, object]) -> dict[str, object]:
-    """克隆 ``setBreakpoints`` 参数并转译其中每个断点的 Cy 条件表达式。"""
+    """Clone ``setBreakpoints`` args and translate each breakpoint's Cy condition expression."""
 
     patched = dict(arguments)
     raw_bps = arguments.get("breakpoints")
@@ -276,7 +276,7 @@ def build_debug_console_completions(
     manifest: LoadedDebugManifest,
     prefix_text: str,
 ) -> list[dict[str, object]]:
-    """为调试控制台（Debug Console）提供当前程序可见变量与内建关键字的轻量补全候选。"""
+    """Provide lightweight Debug Console completions for visible variables and builtin keywords."""
 
     needle = prefix_text.strip()
     candidates: set[str] = {"True", "False", "None", "len"}
