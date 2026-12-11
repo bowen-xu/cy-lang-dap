@@ -1,3 +1,5 @@
+> **Language**: **English** · [简体中文](README.zh-CN.md)
+
 # cy-lang-dap
 
 Debug Adapter Protocol (DAP) implementation for the [Cy programming language](https://github.com/bowen-xu/cy-lang).
