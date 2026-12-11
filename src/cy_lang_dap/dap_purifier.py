@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import json
+import tokenize
 from collections.abc import Mapping, Sequence
-from typing import cast
+from typing import Final, cast
 
 from cy_lang_dap.manifest_loader import (
     LoadedDebugManifest,
@@ -12,12 +14,32 @@ from cy_lang_dap.manifest_loader import (
 )
 
 __all__: list[str] = [
+    "build_debug_console_completions",
     "extract_tagged_json",
+    "is_noisy_lldb_console_output",
     "normalize_cy_display_value",
     "purify_scopes_payload",
     "purify_stack_frames_payload",
     "purify_variables_payload",
+    "translate_cy_breakpoint_arguments",
+    "translate_cy_condition_to_lldb",
 ]
+
+_LLDB_CONSOLE_NOISE_SUBSTRINGS: Final[tuple[str, ...]] = (
+    "To get started with the debug console try",
+    "For more information visit https://lldb.llvm.org",
+    "Executable binary set to ",
+    "Attached to process ",
+)
+
+_CY_TO_C_CONDITION_TOKENS: Final[dict[str, str]] = {
+    "True": "true",
+    "False": "false",
+    "None": "0",
+    "and": "&&",
+    "or": "||",
+    "not": "!",
+}
 
 
 def purify_stack_frames_payload(
@@ -176,3 +198,104 @@ def extract_tagged_json(output: str, prefix: str) -> dict[str, object] | None:
             if isinstance(parsed, dict):
                 return cast(dict[str, object], parsed)
     return None
+
+
+def is_noisy_lldb_console_output(category: str, text: str) -> bool:
+    """判断 ``output`` 事件是否属于应当屏蔽的 ``lldb-dap`` 内部控制台提示噪音。"""
+
+    if category != "console":
+        return False
+    stripped = text.strip()
+    if not stripped:
+        return True
+    if any(marker in stripped for marker in _LLDB_CONSOLE_NOISE_SUBSTRINGS):
+        return True
+    return stripped.startswith("Process ") and "exited with status = 9" in stripped
+
+
+def translate_cy_condition_to_lldb(condition: str) -> str:
+    """将断点条件中的 Cy 布尔/逻辑关键字安全转译为 LLDB C 表达式词法（不破坏字符串字面量）。"""
+
+    src = condition.strip()
+    if not src:
+        return src
+    out_parts: list[str] = []
+    prev_end = (1, 0)
+    lines = src.splitlines(keepends=True)
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(src).readline))
+    except tokenize.TokenError:
+        return src
+
+    for tok in tokens:
+        if tok.type in (tokenize.ENDMARKER, tokenize.ENCODING):
+            continue
+        s_row, s_col = tok.start
+        p_row, p_col = prev_end
+        if s_row == p_row and s_col > p_col:
+            out_parts.append(lines[s_row - 1][p_col:s_col])
+        elif s_row > p_row:
+            out_parts.append(lines[p_row - 1][p_col:])
+            for mid in range(p_row, s_row - 1):
+                out_parts.append(lines[mid])
+            out_parts.append(lines[s_row - 1][:s_col])
+
+        if tok.type == tokenize.NAME and tok.string in _CY_TO_C_CONDITION_TOKENS:
+            replacement = _CY_TO_C_CONDITION_TOKENS[tok.string]
+            out_parts.append(f"{replacement} " if replacement == "!" else replacement)
+        else:
+            out_parts.append(tok.string)
+        prev_end = tok.end
+
+    return "".join(out_parts).strip()
+
+
+def translate_cy_breakpoint_arguments(arguments: Mapping[str, object]) -> dict[str, object]:
+    """克隆 ``setBreakpoints`` 参数并转译其中每个断点的 Cy 条件表达式。"""
+
+    patched = dict(arguments)
+    raw_bps = arguments.get("breakpoints")
+    if not isinstance(raw_bps, list):
+        return patched
+    converted_bps: list[object] = []
+    for item in raw_bps:
+        if not isinstance(item, Mapping):
+            converted_bps.append(item)
+            continue
+        bp_dict = dict(cast(Mapping[str, object], item))
+        cond = bp_dict.get("condition")
+        if isinstance(cond, str) and cond.strip():
+            bp_dict["condition"] = translate_cy_condition_to_lldb(cond)
+        converted_bps.append(bp_dict)
+    patched["breakpoints"] = converted_bps
+    return patched
+
+
+def build_debug_console_completions(
+    *,
+    manifest: LoadedDebugManifest,
+    prefix_text: str,
+) -> list[dict[str, object]]:
+    """为调试控制台（Debug Console）提供当前程序可见变量与内建关键字的轻量补全候选。"""
+
+    needle = prefix_text.strip()
+    candidates: set[str] = {"True", "False", "None", "len"}
+    candidates.update(manifest.globals_by_name.keys())
+    for fn_meta in manifest.functions_by_abi.values():
+        if not fn_meta.is_internal:
+            candidates.update(fn_meta.locals.keys())
+            candidates.update(fn_meta.params)
+
+    items: list[dict[str, object]] = []
+    for name in sorted(candidates):
+        if is_hidden_variable_name(name):
+            continue
+        if needle and not name.startswith(needle):
+            continue
+        items.append(
+            {
+                "label": name,
+                "type": "function" if name == "len" else "variable",
+            }
+        )
+    return items

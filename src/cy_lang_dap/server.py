@@ -35,6 +35,7 @@ _PASSTHROUGH_COMMANDS: Final[frozenset[str]] = frozenset(
         "stepIn",
         "stepOut",
         "pause",
+        "source",
     }
 )
 
@@ -47,8 +48,13 @@ def default_cy_dap_capabilities() -> dict[str, object]:
         "supportsEvaluateForHovers": True,
         "supportsSetVariable": True,
         "supportsExceptionInfoRequest": True,
-        "supportsTerminateRequest": True,
+        "supportsTerminateRequest": False,
+        "supportsRestartRequest": False,
         "supportsConditionalBreakpoints": True,
+        "supportsHitConditionalBreakpoints": True,
+        "supportsLogPoints": True,
+        "supportsCompletionsRequest": True,
+        "supportsLoadedSourcesRequest": True,
         "exceptionBreakpointFilters": [
             {
                 "filter": "raised",
@@ -72,17 +78,24 @@ class CyDebugAdapterServer:
     compiler_root: Path | None
     lldb_dap_path: Path | None
     _next_seq: int
+    _next_bp_id: int
     _should_exit: bool
     _writer_lock: threading.Lock
+    _state_lock: threading.Lock
     _active_writer: BinaryIO | None
     _bridge: LldbDapSessionBridge | None
     _client_init_args: dict[str, object]
     _pending_breakpoints: dict[str, dict[str, object]]
+    _pending_bp_ids: dict[str, list[int]]
+    _bp_generation: int
     _break_on_raised: bool
     _break_on_uncaught: bool
     _client_config_done: bool
+    _backend_ready: bool
     _backend_config_sent: bool
+    _pending_config_done_seqs: list[int]
     _pending_reverse_requests: dict[int, int]
+    _launched_source_path: str
 
     def __init__(
         self,
@@ -93,17 +106,24 @@ class CyDebugAdapterServer:
         self.compiler_root = compiler_root
         self.lldb_dap_path = lldb_dap_path
         self._next_seq = 1
+        self._next_bp_id = 1
         self._should_exit = False
         self._writer_lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._active_writer = None
         self._bridge = None
         self._client_init_args = {}
         self._pending_breakpoints = {}
+        self._pending_bp_ids = {}
+        self._bp_generation = 0
         self._break_on_raised = False
         self._break_on_uncaught = True
         self._client_config_done = False
+        self._backend_ready = False
         self._backend_config_sent = False
+        self._pending_config_done_seqs = []
         self._pending_reverse_requests = {}
+        self._launched_source_path = ""
 
     def serve_streams(self, reader: BinaryIO, writer: BinaryIO) -> None:
         """在给定输入输出字节流上运行全双工 DAP 消息循环直至会话结束。"""
@@ -127,10 +147,12 @@ class CyDebugAdapterServer:
         msg_type = message.get("type")
         if msg_type == "response":
             raw_rseq = message.get("request_seq")
-            if isinstance(raw_rseq, int) and self._bridge is not None:
-                backend_seq = self._pending_reverse_requests.pop(raw_rseq, None)
-                if backend_seq is not None:
-                    self._bridge.forward_reverse_response(backend_seq, message)
+            if isinstance(raw_rseq, int):
+                with self._state_lock:
+                    backend_seq = self._pending_reverse_requests.pop(raw_rseq, None)
+                    bridge = self._bridge
+                if backend_seq is not None and bridge is not None:
+                    bridge.forward_reverse_response(backend_seq, message)
             return []
         if msg_type != "request":
             return []
@@ -162,60 +184,139 @@ class CyDebugAdapterServer:
         if command == "setBreakpoints":
             return [self._handle_set_breakpoints(request_seq, arguments)]
 
+        if command in (
+            "setFunctionBreakpoints",
+            "setInstructionBreakpoints",
+            "setDataBreakpoints",
+            "breakpointLocations",
+        ):
+            return [
+                self._make_response(
+                    request_seq=request_seq,
+                    command=command,
+                    body={"breakpoints": []},
+                )
+            ]
+
         if command == "setExceptionBreakpoints":
             return [self._handle_set_exception_breakpoints(request_seq, arguments)]
+
+        if command == "loadedSources":
+            sources = (
+                [
+                    {
+                        "name": Path(self._launched_source_path).name,
+                        "path": self._launched_source_path,
+                    }
+                ]
+                if self._launched_source_path
+                else []
+            )
+            return [
+                self._make_response(
+                    request_seq=request_seq,
+                    command=command,
+                    body={"sources": sources},
+                )
+            ]
+
+        if command == "modules":
+            return [
+                self._make_response(
+                    request_seq=request_seq,
+                    command=command,
+                    body={"modules": [], "totalModules": 0},
+                )
+            ]
 
         if command == "launch":
             return self._handle_launch(request_seq, arguments)
 
         if command == "configurationDone":
-            self._client_config_done = True
-            if self._bridge is not None and not self._backend_config_sent:
-                self._backend_config_sent = True
-                _ = self._bridge.send_configuration_done()
-            return [self._make_response(request_seq=request_seq, command=command)]
+            return self._handle_configuration_done(request_seq)
 
         if command == "disconnect":
             self._should_exit = True
-            if self._bridge is not None:
-                _ = self._bridge.call_backend("disconnect", arguments, timeout=3.0)
+            with self._state_lock:
+                bridge = self._bridge
+            if bridge is not None:
+                _ = bridge.disconnect_and_terminate(
+                    arguments,
+                    emit_terminated_event=False,
+                )
                 self._close_bridge()
             return [self._make_response(request_seq=request_seq, command=command)]
 
         if command == "terminate":
-            if self._bridge is not None:
-                _ = self._bridge.call_backend("terminate", arguments, timeout=3.0)
+            with self._state_lock:
+                bridge = self._bridge
+            if bridge is not None:
+                _ = bridge.disconnect_and_terminate(
+                    {"terminateDebuggee": True},
+                    emit_terminated_event=True,
+                )
+                self._close_bridge()
+            else:
+                self._send_to_client(self._make_event("terminated", {}))
             return [self._make_response(request_seq=request_seq, command=command)]
 
-        if self._bridge is None:
+        with self._state_lock:
+            bridge = self._bridge
+            ready = self._backend_ready
+
+        if bridge is None or not ready:
+            if command == "threads":
+                return [
+                    self._make_response(
+                        request_seq=request_seq,
+                        command=command,
+                        body={"threads": []},
+                    )
+                ]
+            if command == "completions":
+                return [
+                    self._make_response(
+                        request_seq=request_seq,
+                        command=command,
+                        body={"targets": []},
+                    )
+                ]
             return [
                 self._make_error_response(
                     request_seq=request_seq,
                     command=command,
-                    error_message=f"unsupported DAP command in current state: {command}",
+                    error_message=f"调试会话尚未就绪或已结束: {command}",
                 )
             ]
 
+        if command == "pause":
+            res = bridge.request_pause(arguments)
+            return [self._wrap_backend_result(request_seq, command, res)]
         if command in _PASSTHROUGH_COMMANDS:
-            res = self._bridge.call_backend(command, arguments)
+            if command in ("continue", "next", "stepIn", "stepOut"):
+                bridge.clear_pause_pending()
+            res = bridge.call_backend(command, arguments)
+            return [self._wrap_backend_result(request_seq, command, res)]
+        if command == "completions":
+            res = bridge.completions(arguments)
             return [self._wrap_backend_result(request_seq, command, res)]
         if command == "stackTrace":
-            res = self._bridge.purified_stack_trace(arguments)
+            res = bridge.purified_stack_trace(arguments)
             return [self._wrap_backend_result(request_seq, command, res)]
         if command == "scopes":
-            res = self._bridge.purified_scopes(arguments)
+            res = bridge.purified_scopes(arguments)
             return [self._wrap_backend_result(request_seq, command, res)]
         if command == "variables":
-            res = self._bridge.purified_variables(arguments)
+            res = bridge.purified_variables(arguments)
             return [self._wrap_backend_result(request_seq, command, res)]
         if command == "setVariable":
-            res = self._bridge.set_variable(arguments)
+            res = bridge.set_variable(arguments)
             return [self._wrap_backend_result(request_seq, command, res)]
         if command == "exceptionInfo":
-            res = self._bridge.exception_info()
+            res = bridge.exception_info()
             return [self._wrap_backend_result(request_seq, command, res)]
         if command == "evaluate":
-            res = self._bridge.evaluate_cy_expression(arguments)
+            res = bridge.evaluate_cy_expression(arguments)
             return [self._wrap_backend_result(request_seq, command, res)]
 
         return [
@@ -238,33 +339,65 @@ class CyDebugAdapterServer:
             else ""
         )
         norm_key = os.path.abspath(src_path) if src_path else "<unknown>"
-        self._pending_breakpoints[norm_key] = dict(arguments)
 
-        if self._bridge is not None:
-            return self._wrap_backend_result(
-                request_seq,
-                "setBreakpoints",
-                self._bridge.set_breakpoints(arguments),
-            )
+        with self._state_lock:
+            ready = self._backend_ready
+            bridge = self._bridge
+            if not ready or bridge is None:
+                self._pending_breakpoints[norm_key] = dict(arguments)
+                self._bp_generation += 1
+                raw_bps = arguments.get("breakpoints")
+                bp_ids: list[int] = []
+                tentative: list[dict[str, object]] = []
+                if isinstance(raw_bps, list):
+                    for bp in raw_bps:
+                        if isinstance(bp, Mapping):
+                            bp_id = self._next_bp_id
+                            self._next_bp_id += 1
+                            bp_ids.append(bp_id)
+                            line = bp.get("line", 1)
+                            tentative.append(
+                                {
+                                    "id": bp_id,
+                                    "verified": True,
+                                    "line": line if isinstance(line, int) else 1,
+                                }
+                            )
+                self._pending_bp_ids[norm_key] = bp_ids
+                return self._make_response(
+                    request_seq=request_seq,
+                    command="setBreakpoints",
+                    body={"breakpoints": tentative},
+                )
 
-        raw_bps = arguments.get("breakpoints")
-        tentative: list[dict[str, object]] = []
-        if isinstance(raw_bps, list):
-            for idx, bp in enumerate(raw_bps, start=1):
-                if isinstance(bp, Mapping):
-                    line = bp.get("line", 1)
-                    tentative.append(
-                        {
-                            "id": idx,
-                            "verified": True,
-                            "line": line if isinstance(line, int) else 1,
-                        }
-                    )
-        return self._make_response(
-            request_seq=request_seq,
-            command="setBreakpoints",
-            body={"breakpoints": tentative},
+        return self._wrap_backend_result(
+            request_seq,
+            "setBreakpoints",
+            bridge.set_breakpoints(arguments),
         )
+
+    def _handle_configuration_done(self, request_seq: int) -> list[dict[str, object]]:
+        with self._state_lock:
+            self._client_config_done = True
+            ready = self._backend_ready
+            bridge = self._bridge
+            if ready and bridge is not None and not self._backend_config_sent:
+                self._backend_config_sent = True
+                send_now = True
+            elif not ready:
+                self._pending_config_done_seqs.append(request_seq)
+                return []
+            else:
+                send_now = False
+
+        if send_now and bridge is not None:
+            bridge.send_configuration_done_async(
+                lambda resp: self._send_to_client(
+                    self._wrap_backend_result(request_seq, "configurationDone", resp)
+                )
+            )
+            return []
+        return [self._make_response(request_seq=request_seq, command="configurationDone")]
 
     def _handle_set_exception_breakpoints(
         self,
@@ -277,12 +410,17 @@ class CyDebugAdapterServer:
             if isinstance(raw_filters, list)
             else set()
         )
-        self._break_on_raised = "raised" in filters
-        self._break_on_uncaught = "uncaught" in filters
-        if self._bridge is not None:
-            self._bridge.update_exception_filters(
-                break_on_raised=self._break_on_raised,
-                break_on_uncaught=self._break_on_uncaught,
+        with self._state_lock:
+            self._break_on_raised = "raised" in filters
+            self._break_on_uncaught = "uncaught" in filters
+            ready = self._backend_ready
+            bridge = self._bridge
+            raised = self._break_on_raised
+            uncaught = self._break_on_uncaught
+        if ready and bridge is not None:
+            bridge.update_exception_filters(
+                break_on_raised=raised,
+                break_on_uncaught=uncaught,
             )
         return self._make_response(
             request_seq=request_seq,
@@ -309,6 +447,7 @@ class CyDebugAdapterServer:
         raw_cwd = str(arguments.get("cwd", "")).strip()
         if not program_path.is_absolute() and raw_cwd:
             program_path = Path(raw_cwd) / program_path
+        self._launched_source_path = str(program_path.resolve())
         resolved_cwd = raw_cwd or str(program_path.resolve().parent)
 
         raw_cache_dir = arguments.get("buildCacheDir")
@@ -379,29 +518,90 @@ class CyDebugAdapterServer:
             emit_to_client=self._emit_async_from_bridge,
             send_reverse_request=self._emit_reverse_request_from_bridge,
         )
-        self._bridge = bridge
+        with self._state_lock:
+            self._bridge = bridge
+            self._backend_ready = False
+            init_args_snapshot = dict(self._client_init_args)
+            initial_raised = self._break_on_raised
+            initial_uncaught = self._break_on_uncaught
 
         def _on_backend_launch(resp: dict[str, object]) -> None:
             wrapped = self._wrap_backend_result(request_seq, "launch", resp)
             self._send_to_client(wrapped)
 
-        bridge.initialize_and_launch(
-            client_init_args=self._client_init_args,
-            executable_path=artifact.executable_path,
-            formatter_script_path=formatter_path,
-            program_args=prog_args,
-            cwd=resolved_cwd,
-            env=env_map,
-            stop_on_entry=stop_on_entry,
-            run_in_terminal=run_in_terminal,
-            break_on_raised=self._break_on_raised,
-            break_on_uncaught=self._break_on_uncaught,
-            pending_breakpoints=self._pending_breakpoints,
-            on_launch_response=_on_backend_launch,
-        )
-        if self._client_config_done and not self._backend_config_sent:
-            self._backend_config_sent = True
-            _ = bridge.send_configuration_done()
+        def _launch_worker() -> None:
+            ok = bridge.initialize_and_launch(
+                client_init_args=init_args_snapshot,
+                executable_path=artifact.executable_path,
+                source_program_path=program_path,
+                formatter_script_path=formatter_path,
+                program_args=prog_args,
+                cwd=resolved_cwd,
+                env=env_map,
+                stop_on_entry=stop_on_entry,
+                run_in_terminal=run_in_terminal,
+                break_on_raised=initial_raised,
+                break_on_uncaught=initial_uncaught,
+                on_launch_response=_on_backend_launch,
+            )
+            if not ok:
+                with self._state_lock:
+                    stale_seqs = list(self._pending_config_done_seqs)
+                    self._pending_config_done_seqs.clear()
+                for cseq in stale_seqs:
+                    self._send_to_client(
+                        self._make_error_response(
+                            request_seq=cseq,
+                            command="configurationDone",
+                            error_message="launch handshake failed",
+                        )
+                    )
+                return
+
+            while True:
+                with self._state_lock:
+                    gen = self._bp_generation
+                    bp_snapshot = dict(self._pending_breakpoints)
+                    id_snapshot = dict(self._pending_bp_ids)
+                for key, bp_args in bp_snapshot.items():
+                    bridge.replay_breakpoints(bp_args, id_snapshot.get(key, []))
+                with self._state_lock:
+                    if self._bp_generation == gen:
+                        self._backend_ready = True
+                        latest_raised = self._break_on_raised
+                        latest_uncaught = self._break_on_uncaught
+                        cfg_seqs = list(self._pending_config_done_seqs)
+                        self._pending_config_done_seqs.clear()
+                        send_cfg = self._client_config_done and not self._backend_config_sent
+                        if send_cfg:
+                            self._backend_config_sent = True
+                        break
+
+            if (latest_raised, latest_uncaught) != (initial_raised, initial_uncaught):
+                bridge.update_exception_filters(
+                    break_on_raised=latest_raised,
+                    break_on_uncaught=latest_uncaught,
+                )
+
+            if send_cfg:
+                def _on_cfg_done(resp: dict[str, object]) -> None:
+                    for cseq in cfg_seqs:
+                        self._send_to_client(
+                            self._wrap_backend_result(cseq, "configurationDone", resp)
+                        )
+
+                bridge.send_configuration_done_async(_on_cfg_done)
+            else:
+                for cseq in cfg_seqs:
+                    self._send_to_client(
+                        self._make_response(request_seq=cseq, command="configurationDone")
+                    )
+
+        threading.Thread(
+            target=_launch_worker,
+            name="cy-dap-launch-handshake",
+            daemon=True,
+        ).start()
         return []
 
     def _emit_async_from_bridge(self, partial_event: Mapping[str, object]) -> None:
@@ -421,7 +621,8 @@ class CyDebugAdapterServer:
         backend_request_seq: int,
     ) -> None:
         client_seq = self._allocate_seq()
-        self._pending_reverse_requests[client_seq] = backend_request_seq
+        with self._state_lock:
+            self._pending_reverse_requests[client_seq] = backend_request_seq
         self._send_to_client(
             {
                 "seq": client_seq,
@@ -439,9 +640,12 @@ class CyDebugAdapterServer:
             write_dap_message(writer, payload)
 
     def _close_bridge(self) -> None:
-        if self._bridge is not None:
-            self._bridge.close()
+        with self._state_lock:
+            bridge = self._bridge
             self._bridge = None
+            self._backend_ready = False
+        if bridge is not None:
+            bridge.close()
 
     def _wrap_backend_result(
         self,

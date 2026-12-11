@@ -163,16 +163,13 @@ def on_cy_throw_hit(frame: object, _bp_loc: object, _internal_dict: object) -> b
 
 
 def inspect_exception_json() -> str:
-    """返回最近一次拦截到的 Cy 异常 JSON 标记串，供 DAP ``exceptionInfo`` 消费。"""
+    """返回最近一次拦截到的 Cy 异常 JSON 标记串；若未捕获到 Cy 异常则显式标记 ``found=False``。"""
 
     recorded = SESSION_STATE.get("last_exception")
     if not isinstance(recorded, Mapping):
-        payload: dict[str, object] = {
-            "exceptionId": "Exception",
-            "description": "Uncaught Cy exception",
-        }
+        payload: dict[str, object] = {"found": False}
     else:
-        payload = dict(cast(Mapping[str, object], recorded))
+        payload = {"found": True, **dict(cast(Mapping[str, object], recorded))}
     return "__CY_EXC__:" + json.dumps(payload, ensure_ascii=False)
 
 
@@ -394,11 +391,30 @@ def _eval_ast(node: ast.AST, frame: object) -> _CyEvalValue:
             return _CyEvalValue(scalar=+operand, has_scalar=True)
         if isinstance(node.op, ast.Not):
             return _CyEvalValue(scalar=not bool(operand), has_scalar=True, cy_type="bool")
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            result_and = True
+            for val_node in node.values:
+                if not bool(_eval_ast(val_node, frame).to_python_scalar()):
+                    result_and = False
+                    break
+            return _CyEvalValue(scalar=result_and, has_scalar=True, cy_type="bool")
+        if isinstance(node.op, ast.Or):
+            result_or = False
+            for val_node in node.values:
+                if bool(_eval_ast(val_node, frame).to_python_scalar()):
+                    result_or = True
+                    break
+            return _CyEvalValue(scalar=result_or, has_scalar=True, cy_type="bool")
     if isinstance(node, ast.BinOp):
-        left = cast(int | float | str, _eval_ast(node.left, frame).to_python_scalar())
-        right = cast(int | float | str, _eval_ast(node.right, frame).to_python_scalar())
+        left = _eval_ast(node.left, frame).to_python_scalar()
+        right = _eval_ast(node.right, frame).to_python_scalar()
         if isinstance(node.op, ast.Add):
-            return _CyEvalValue(scalar=cast(int, left) + cast(int, right), has_scalar=True)
+            if isinstance(left, str) and isinstance(right, str):
+                return _CyEvalValue(scalar=left + right, has_scalar=True, cy_type="str")
+            if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+                return _CyEvalValue(scalar=left + right, has_scalar=True)
+            raise TypeError("不支持不同类型的 '+' 运算")
         if isinstance(node.op, ast.Sub) and isinstance(left, (int, float)) and isinstance(
             right, (int, float)
         ):
@@ -407,6 +423,10 @@ def _eval_ast(node: ast.AST, frame: object) -> _CyEvalValue:
             right, (int, float)
         ):
             return _CyEvalValue(scalar=left * right, has_scalar=True)
+        if isinstance(node.op, ast.Div) and isinstance(left, (int, float)) and isinstance(
+            right, (int, float)
+        ):
+            return _CyEvalValue(scalar=left / right, has_scalar=True, cy_type="float64")
         if isinstance(node.op, ast.FloorDiv) and isinstance(left, int) and isinstance(right, int):
             return _CyEvalValue(scalar=left // right, has_scalar=True)
         if isinstance(node.op, ast.Mod) and isinstance(left, int) and isinstance(right, int):

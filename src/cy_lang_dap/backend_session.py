@@ -2,21 +2,30 @@
 
 from __future__ import annotations
 
+import json
+import os
 import queue
+import signal
 import subprocess
+import sys
 import threading
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, cast
 
 from cy_lang_dap.dap_purifier import (
+    build_debug_console_completions,
     extract_tagged_json,
+    is_noisy_lldb_console_output,
     normalize_cy_display_value,
     purify_scopes_payload,
     purify_stack_frames_payload,
     purify_variables_payload,
+    translate_cy_breakpoint_arguments,
 )
+from cy_lang_dap.launcher import launch_spec_path_for_token
 from cy_lang_dap.manifest_loader import (
     LoadedDebugManifest,
     clean_dwarf_type_to_cy,
@@ -53,6 +62,15 @@ class LldbDapSessionBridge:
     _frame_raw_names: dict[int, str]
     _scope_meta: dict[int, tuple[int, bool]]
     _last_exception: dict[str, str]
+    _source_program_path: str
+    _launch_cwd: str
+    _launch_env: dict[str, str]
+    _program_args: list[str]
+    _pause_pending: bool
+    _target_pid: int | None
+    _backend_to_client_bp_id: dict[int, int]
+    _terminated_emitted: bool
+    _launch_spec_files: list[Path]
 
     def __init__(
         self,
@@ -79,6 +97,15 @@ class LldbDapSessionBridge:
             "exceptionId": "Exception",
             "description": "",
         }
+        self._source_program_path = ""
+        self._launch_cwd = ""
+        self._launch_env = {}
+        self._program_args = []
+        self._pause_pending = False
+        self._target_pid = None
+        self._backend_to_client_bp_id = {}
+        self._terminated_emitted = False
+        self._launch_spec_files = []
 
         self._process = subprocess.Popen(
             [str(lldb_dap_path), "--no-lldbinit", "--repl-mode", "command"],
@@ -104,6 +131,7 @@ class LldbDapSessionBridge:
         *,
         client_init_args: Mapping[str, object],
         executable_path: Path,
+        source_program_path: Path,
         formatter_script_path: Path,
         program_args: list[str],
         cwd: str,
@@ -112,17 +140,21 @@ class LldbDapSessionBridge:
         run_in_terminal: bool,
         break_on_raised: bool,
         break_on_uncaught: bool,
-        pending_breakpoints: Mapping[str, Mapping[str, object]],
         on_launch_response: Callable[[dict[str, object]], None],
-    ) -> None:
-        """驱动 ``lldb-dap`` 完成初始化、加载格式化器、重放断点并发起目标启动。"""
+    ) -> bool:
+        """驱动 ``lldb-dap`` 完成初始化、目标启动请求与内置格式化器注册。"""
+
+        self._source_program_path = str(source_program_path.resolve())
+        self._launch_cwd = cwd
+        self._launch_env = dict(env)
+        self._program_args = list(program_args)
 
         init_args = dict(client_init_args)
         init_args["adapterID"] = "lldb-dap"
         init_resp = self.call_backend("initialize", init_args, timeout=15.0)
         if not bool(init_resp.get("success", False)):
             on_launch_response(init_resp)
-            return
+            return False
 
         launch_payload: dict[str, object] = {
             "program": str(executable_path),
@@ -147,7 +179,7 @@ class LldbDapSessionBridge:
                     "message": "幕后调试引擎 lldb-dap 初始化超时",
                 }
             )
-            return
+            return False
 
         manifest_path_str = (
             str(self._manifest.manifest_path)
@@ -159,31 +191,122 @@ class LldbDapSessionBridge:
             f"{break_on_raised!r}, {break_on_uncaught!r})",
             frame_id=None,
         )
-        for bp_args in pending_breakpoints.values():
-            bp_resp = self.call_backend("setBreakpoints", bp_args)
-            body = bp_resp.get("body")
-            if isinstance(body, Mapping):
-                raw_bps = body.get("breakpoints")
-                if isinstance(raw_bps, list):
-                    for bp in raw_bps:
-                        if isinstance(bp, Mapping):
-                            self._emit_to_client(
-                                {
-                                    "type": "event",
-                                    "event": "breakpoint",
-                                    "body": {"reason": "changed", "breakpoint": dict(bp)},
-                                }
-                            )
+        return True
+
+    def replay_breakpoints(
+        self,
+        arguments: Mapping[str, object],
+        tentative_ids: list[int],
+    ) -> None:
+        """向已就绪的 ``lldb-dap`` 重放缓存断点，建立断点 ID 映射并向客户端推送更新事件。"""
+
+        patched = translate_cy_breakpoint_arguments(arguments)
+        bp_resp = self.call_backend("setBreakpoints", patched)
+        body = bp_resp.get("body")
+        if not isinstance(body, Mapping):
+            return
+        raw_bps = body.get("breakpoints")
+        if not isinstance(raw_bps, list):
+            return
+        for idx, bp in enumerate(raw_bps):
+            if isinstance(bp, Mapping):
+                bp_payload = dict(cast(Mapping[str, object], bp))
+                backend_id = bp_payload.get("id")
+                if idx < len(tentative_ids):
+                    client_id = tentative_ids[idx]
+                    if isinstance(backend_id, int):
+                        with self._state_lock:
+                            self._backend_to_client_bp_id[backend_id] = client_id
+                    bp_payload["id"] = client_id
+                self._emit_to_client(
+                    {
+                        "type": "event",
+                        "event": "breakpoint",
+                        "body": {"reason": "changed", "breakpoint": bp_payload},
+                    }
+                )
 
     def send_configuration_done(self) -> dict[str, object]:
-        """向 ``lldb-dap`` 发送 ``configurationDone`` 以正式启动目标进程执行。"""
+        """向 ``lldb-dap`` 同步发送 ``configurationDone``。"""
 
         return self.call_backend("configurationDone", {})
 
-    def set_breakpoints(self, arguments: Mapping[str, object]) -> dict[str, object]:
-        """在活跃会话上同步更新源文件断点。"""
+    def send_configuration_done_async(
+        self,
+        on_response: Callable[[dict[str, object]], None],
+    ) -> None:
+        """异步向 ``lldb-dap`` 发送 ``configurationDone``，避免阻塞外层读取循环。"""
 
-        return self.call_backend("setBreakpoints", arguments)
+        self.send_backend_async("configurationDone", {}, on_response)
+
+    def set_breakpoints(self, arguments: Mapping[str, object]) -> dict[str, object]:
+        """在活跃会话上同步更新源文件断点（自动转译 Cy 条件表达式）。"""
+
+        return self.call_backend(
+            "setBreakpoints",
+            translate_cy_breakpoint_arguments(arguments),
+        )
+
+    def request_pause(self, arguments: Mapping[str, object]) -> dict[str, object]:
+        """标记用户主动点击了 Pause 并向 ``lldb-dap`` 发送暂停请求。"""
+
+        with self._state_lock:
+            self._pause_pending = True
+        resp = self.call_backend("pause", arguments)
+        if not bool(resp.get("success", False)):
+            with self._state_lock:
+                self._pause_pending = False
+        return resp
+
+    def clear_pause_pending(self) -> None:
+        """在恢复执行（``continue`` / 单步）前清理待消费的暂停标记。"""
+
+        with self._state_lock:
+            self._pause_pending = False
+
+    def completions(self, arguments: Mapping[str, object]) -> dict[str, object]:
+        """返回 Debug Console 表达式输入的变量补全列表。"""
+
+        text = str(arguments.get("text", ""))
+        targets = build_debug_console_completions(
+            manifest=self._manifest,
+            prefix_text=text,
+        )
+        return {"success": True, "body": {"targets": targets}}
+
+    def disconnect_and_terminate(
+        self,
+        arguments: Mapping[str, object],
+        *,
+        emit_terminated_event: bool = False,
+    ) -> dict[str, object]:
+        """断开调试并确保暂停在断点或终端中的被调试目标进程被立即终止。"""
+
+        disc_args = dict(arguments)
+        if disc_args.get("terminateDebuggee") is not False:
+            disc_args["terminateDebuggee"] = True
+        resp = self.call_backend("disconnect", disc_args, timeout=2.5)
+        self._force_kill_target_process()
+        if emit_terminated_event:
+            self._emit_terminated_once()
+        return resp if bool(resp.get("success", False)) else {"success": True, "body": {}}
+
+    def _force_kill_target_process(self) -> None:
+        with self._state_lock:
+            pid = self._target_pid
+            self._target_pid = None
+        if isinstance(pid, int) and pid > 1 and pid != os.getpid():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    def _emit_terminated_once(self) -> None:
+        with self._state_lock:
+            if self._terminated_emitted:
+                return
+            self._terminated_emitted = True
+        self._emit_to_client({"type": "event", "event": "terminated", "body": {}})
 
     def update_exception_filters(
         self,
@@ -319,7 +442,7 @@ class LldbDapSessionBridge:
             frame_id=None,
         )
         parsed = extract_tagged_json(out, "__CY_EXC__:")
-        if parsed is not None:
+        if parsed is not None and bool(parsed.get("found", True)):
             exc_id = str(parsed.get("exceptionId", "Exception"))
             desc = str(parsed.get("description", ""))
             with self._state_lock:
@@ -461,12 +584,18 @@ class LldbDapSessionBridge:
         for slot in pending:
             slot.response = {"success": False, "message": "会话已关闭"}
             slot.done.set()
+        self._force_kill_target_process()
         if self._process.poll() is None:
             try:
                 self._process.terminate()
-                _ = self._process.wait(timeout=2.0)
+                _ = self._process.wait(timeout=1.5)
             except (OSError, subprocess.TimeoutExpired):
                 self._process.kill()
+        for spec_file in self._launch_spec_files:
+            try:
+                spec_file.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _run_repl_script(self, python_stmt: str, *, frame_id: int | None) -> str:
         args: dict[str, object] = {
@@ -553,11 +682,37 @@ class LldbDapSessionBridge:
                 if isinstance(raw_body, Mapping)
                 else {}
             )
+            if event_name in ("capabilities", "module"):
+                # 严禁将 lldb-dap 内部的 capabilities（如 supportsRestartRequest/C++ 异常过滤器）
+                # 或数百条系统动态库 module 事件透传给前端污染 Cy 调试会话状态。
+                continue
             if event_name == "output":
+                category = str(body.get("category", "console"))
                 text = str(body.get("output", ""))
-                if "To get started with the debug console try" in text:
+                if is_noisy_lldb_console_output(category, text):
                     continue
                 self._emit_to_client({"type": "event", "event": "output", "body": body})
+            elif event_name == "process":
+                raw_pid = body.get("systemProcessId")
+                if isinstance(raw_pid, int) and raw_pid > 0:
+                    with self._state_lock:
+                        self._target_pid = raw_pid
+                if self._source_program_path:
+                    body["name"] = Path(self._source_program_path).name
+                body["startMethod"] = "launch"
+                self._emit_to_client({"type": "event", "event": "process", "body": body})
+            elif event_name == "breakpoint":
+                raw_bp = body.get("breakpoint")
+                if isinstance(raw_bp, Mapping):
+                    bp_copy = dict(cast(Mapping[str, object], raw_bp))
+                    bid = bp_copy.get("id")
+                    if isinstance(bid, int):
+                        with self._state_lock:
+                            bp_copy["id"] = self._backend_to_client_bp_id.get(bid, bid)
+                    body["breakpoint"] = bp_copy
+                self._emit_to_client({"type": "event", "event": "breakpoint", "body": body})
+            elif event_name == "terminated":
+                self._emit_terminated_once()
             elif event_name == "stopped":
                 self._handle_stopped_event(body)
             else:
@@ -572,18 +727,93 @@ class LldbDapSessionBridge:
             if isinstance(raw_args, Mapping)
             else {}
         )
-        if command == "runInTerminal" and not args.get("title"):
-            args["title"] = "Cy Debug"
+        if command == "runInTerminal":
+            args["kind"] = "integrated"
+            args["title"] = "Cy Debug Console"
+            if self._launch_cwd:
+                args["cwd"] = self._launch_cwd
+            merged_env: dict[str, str] = {}
+            raw_backend_env = args.get("env")
+            if isinstance(raw_backend_env, Mapping):
+                for key, val in cast(Mapping[object, object], raw_backend_env).items():
+                    key_str = str(key)
+                    if val is not None and key_str != "TERM":
+                        merged_env[key_str] = str(val)
+            merged_env.update(self._launch_env)
+            raw_cmd = args.get("args")
+            if isinstance(raw_cmd, list) and raw_cmd and self._source_program_path:
+                cmd_list = [str(item) for item in raw_cmd]
+                token = f"{os.getpid()}-{uuid.uuid4().hex[:6]}"
+                spec_file = launch_spec_path_for_token(token)
+                try:
+                    fd = os.open(
+                        str(spec_file),
+                        os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                        0o600,
+                    )
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        json.dump({"cmd": cmd_list, "env": merged_env}, fh)
+                    self._launch_spec_files.append(spec_file)
+                    launcher_py = Path(__file__).resolve().parent / "launcher.py"
+                    args["args"] = [
+                        sys.executable,
+                        str(launcher_py),
+                        token,
+                        "--",
+                        self._source_program_path,
+                        *self._program_args,
+                    ]
+                    # 与 debugpy/adapter/launchers.py 一致：环境变量经启动描述文件注入，
+                    # 向 VS Code 标准 runInTerminal 传空字典 `{}`，触发 VS Code 生成
+                    # `/usr/bin/env <python> .../launcher.py <token> -- <file.cy>` 整洁命令行。
+                    args["env"] = {}
+                except OSError:
+                    args["env"] = merged_env
+            else:
+                args["env"] = merged_env
         self._send_reverse_request(command, args, backend_seq)
 
     def _handle_stopped_event(self, body: dict[str, object]) -> None:
+        raw_hits = body.get("hitBreakpointIds")
+        if isinstance(raw_hits, list):
+            with self._state_lock:
+                body["hitBreakpointIds"] = [
+                    self._backend_to_client_bp_id.get(hid, hid)
+                    if isinstance(hid, int)
+                    else hid
+                    for hid in raw_hits
+                ]
+
+        desc = str(body.get("description", ""))
+        txt = str(body.get("text", ""))
+        with self._state_lock:
+            was_pause = self._pause_pending
+            self._pause_pending = False
+
+        if (
+            was_pause
+            or body.get("reason") == "pause"
+            or "SIGSTOP" in desc
+            or "SIGSTOP" in txt
+            or "SIGINT" in desc
+            or "SIGINT" in txt
+        ):
+            body["reason"] = "pause"
+            body["description"] = "Paused"
+            body.pop("text", None)
+            body.pop("hitBreakpointIds", None)
+            self._emit_to_client({"type": "event", "event": "stopped", "body": body})
+            return
+
         tid = body.get("threadId")
+        is_cy_eh_stop = False
         if isinstance(tid, int):
             top_raw = self._peek_top_raw_frame_name(tid)
             if top_raw and is_hidden_runtime_symbol(top_raw) and any(
                 token in top_raw
                 for token in ("cy_throw", "cy_terminate", "terminate", "abort", "cxa")
             ):
+                is_cy_eh_stop = True
                 exc_resp = self.exception_info()
                 exc_body = cast(Mapping[str, object], exc_resp.get("body") or {})
                 exc_id = str(exc_body.get("exceptionId", "Exception"))
@@ -592,6 +822,14 @@ class LldbDapSessionBridge:
                 body["description"] = f"Exception has occurred: {exc_id}"
                 body["text"] = f"{exc_id}: {exc_desc}" if exc_desc else exc_id
                 body.pop("hitBreakpointIds", None)
+
+        if not is_cy_eh_stop and body.get("reason") == "exception":
+            sig_detail = txt or desc or "Runtime signal"
+            with self._state_lock:
+                self._last_exception = {
+                    "exceptionId": "RuntimeSignal",
+                    "description": sig_detail,
+                }
         self._emit_to_client({"type": "event", "event": "stopped", "body": body})
 
     def _peek_top_raw_frame_name(self, thread_id: int) -> str:
