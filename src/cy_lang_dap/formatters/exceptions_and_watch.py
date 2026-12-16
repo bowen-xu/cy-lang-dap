@@ -25,7 +25,12 @@ from cy_lang_dap.formatters.lldb_memory import (
     deref_if_pointer,
     getattr_call,
     int_from,
+    is_cy_dict_type_name,
+    is_cy_list_type_name,
+    is_cy_set_type_name,
+    is_cy_str_type_name,
     read_process_bytes,
+    unwrapped_cy_type_name,
 )
 
 __all__: list[str] = [
@@ -200,9 +205,8 @@ class _CyEvalValue:
         val = self.sbvalue
         if val is None:
             raise ValueError("expression value is unavailable")
-        vtype = getattr_call(val, "GetType")
-        tname = str(getattr_call(vtype, "GetName") or "").strip()
-        if tname in {"cy_str_t", "struct cy_str_t", "const cy_str_t"}:
+        tname = unwrapped_cy_type_name(val)
+        if is_cy_str_type_name(tname):
             return decode_cy_str_from_valobj(val) or ""
         if tname in {"bool", "_Bool"}:
             return bool(int_from(getattr_call(val, "GetValueAsUnsigned", 0)) & 1)
@@ -284,13 +288,13 @@ def _eval_subscript(container: _CyEvalValue, key_val: _CyEvalValue) -> _CyEvalVa
     val = container.sbvalue
     if val is None:
         raise TypeError(f"'{container.cy_type}' 不支持下标访问")
-    tname = str(getattr_call(getattr_call(val, "GetType"), "GetName") or "").strip()
-    if tname in {"cy_str_t", "struct cy_str_t", "const cy_str_t"}:
+    tname = unwrapped_cy_type_name(val)
+    if is_cy_str_type_name(tname):
         s = decode_cy_str_from_valobj(val) or ""
         if not isinstance(key_scalar, int):
             raise TypeError("str 下标必须为整数")
         return _CyEvalValue(scalar=s[key_scalar], has_scalar=True, cy_type="str")
-    if tname.startswith("cy_list"):
+    if is_cy_list_type_name(tname):
         if not isinstance(key_scalar, int):
             raise TypeError("list 下标必须为整数")
         parsed = list_active_elements(val, MAX_HASH_CAP)
@@ -303,7 +307,7 @@ def _eval_subscript(container: _CyEvalValue, key_val: _CyEvalValue) -> _CyEvalVa
         elem = items[idx]
         et = str(getattr_call(getattr_call(elem, "GetType"), "GetName") or "")
         return _CyEvalValue(sbvalue=elem, cy_type=et)
-    if tname.startswith("cy_dict"):
+    if is_cy_dict_type_name(tname):
         parsed_d = dict_active_entries(val, MAX_HASH_CAP)
         if parsed_d is None:
             raise ValueError("dict 尚未初始化")
@@ -334,15 +338,15 @@ def _eval_len(target_val: _CyEvalValue) -> _CyEvalValue:
     val = target_val.sbvalue
     if val is None:
         raise TypeError("len() 目标无效")
-    tname = str(getattr_call(getattr_call(val, "GetType"), "GetName") or "").strip()
-    if tname in {"cy_str_t", "struct cy_str_t", "const cy_str_t"}:
+    tname = unwrapped_cy_type_name(val)
+    if is_cy_str_type_name(tname):
         if decode_cy_str_from_valobj(val) is None:
             raise ValueError("str 尚未初始化")
         base = deref_if_pointer(val)
         return _CyEvalValue(scalar=child_signed(base, "len", 0), has_scalar=True, cy_type="int64")
-    if tname.startswith(("cy_list", "cy_dict", "cy_set")):
+    if is_cy_list_type_name(tname) or is_cy_dict_type_name(tname) or is_cy_set_type_name(tname):
         base = deref_if_pointer(val)
-        return _CyEvalValue(scalar=child_signed(base, "len", 0), has_scalar=True, cy_type="int64")
+        return _CyEvalValue(scalar=child_signed(base, "__len", 0), has_scalar=True, cy_type="int64")
     if tname.startswith("cy_tuple") or bool(
         getattr_call(getattr_call(val, "GetType"), "IsArrayType")
     ):

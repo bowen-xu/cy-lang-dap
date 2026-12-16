@@ -36,10 +36,14 @@ _HIDDEN_SYMBOL_PREFIXES: Final[tuple[str, ...]] = (
     "cy_begin_catch",
     "cy_end_catch",
     "cy_caught_exception_",
-    "cy_list_",
-    "cy_dict_",
-    "cy_set_",
-    "cy_str_",
+    "std__std_raw_list_",
+    "std__std_raw_dict_",
+    "std__std_raw_set_",
+    "std__str__",
+    "std_raw_list_",
+    "std_raw_dict_",
+    "std_raw_set_",
+    "__std_td_",
     "cy_panic_",
     "std::terminate",
     "__pthread_",
@@ -57,8 +61,8 @@ _HIDDEN_EXACT_SYMBOLS: Final[frozenset[str]] = frozenset(
     }
 )
 
-_CY_CONTAINER_RE: Final[re.Pattern[str]] = re.compile(
-    r"^cy_(list|dict|set|tuple|variant|vref)(?:_storage)?\[(.*)\]\s*\*?$"
+_CY_COMPOSITE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^cy_(tuple|variant|vref)\[(.*)\]\s*\*?$"
 )
 
 
@@ -105,8 +109,13 @@ def clean_dwarf_type_to_cy(raw_type: str) -> str:
     text = raw_type.strip()
     if not text:
         return "unknown"
-    if text in {"cy_str_t", "struct cy_str_t", "const cy_str_t"}:
-        return "str"
+    changed = True
+    while changed:
+        changed = False
+        for prefix in ("const ", "struct ", "class "):
+            if text.startswith(prefix):
+                text = text[len(prefix) :].strip()
+                changed = True
     if text in {"_Bool", "bool"}:
         return "bool"
     if text in {"long long", "int64_t", "int64"}:
@@ -130,7 +139,7 @@ def clean_dwarf_type_to_cy(raw_type: str) -> str:
     if text in {"float", "float32"}:
         return "float32"
 
-    match = _CY_CONTAINER_RE.match(text)
+    match = _CY_COMPOSITE_RE.match(text)
     if match:
         kind, inner = match.group(1), match.group(2)
         if kind == "variant":

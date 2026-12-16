@@ -15,6 +15,10 @@ from cy_lang_dap.formatters.lldb_memory import (
     deref_if_pointer,
     getattr_call,
     int_from,
+    is_cy_dict_type_name,
+    is_cy_list_type_name,
+    is_cy_set_type_name,
+    is_cy_str_type_name,
     process_of,
     read_process_bytes,
     resolve_cy_type_to_sbtype,
@@ -42,6 +46,20 @@ __all__: list[str] = [
 ]
 
 
+def _pointee_type_and_size(ptr_child: object) -> tuple[object, int] | None:
+    """Resolve the pointee ``SBType`` and ABI byte stride from a ``ptr[T]`` field."""
+
+    if ptr_child is None or not bool(getattr_call(ptr_child, "IsValid")):
+        return None
+    elem_type = getattr_call(getattr_call(ptr_child, "GetType"), "GetPointeeType")
+    if elem_type is None or not bool(getattr_call(elem_type, "IsValid")):
+        return None
+    elem_size = int_from(getattr_call(elem_type, "GetByteSize"), 0)
+    if elem_size <= 0 or elem_size > 65536:
+        return None
+    return (elem_type, elem_size)
+
+
 def format_sbvalue_inline(valobj: object, depth: int = 0) -> str:
     """Recursively render any ``SBValue`` as a single-line Cy value string."""
 
@@ -52,17 +70,17 @@ def format_sbvalue_inline(valobj: object, depth: int = 0) -> str:
     vtype = getattr_call(valobj, "GetType")
     type_name = str(getattr_call(vtype, "GetName") or "").strip()
 
-    if type_name in {"cy_str_t", "struct cy_str_t", "const cy_str_t"}:
+    if is_cy_str_type_name(type_name):
         decoded = decode_cy_str_from_valobj(valobj)
         return repr(decoded) if decoded is not None else "<uninitialized str>"
     if type_name in {"bool", "_Bool"}:
         uval = int_from(getattr_call(valobj, "GetValueAsUnsigned", 0))
         return "True" if (uval & 1) else "False"
-    if type_name.startswith("cy_list"):
+    if is_cy_list_type_name(type_name):
         return cy_list_summary(valobj, None)
-    if type_name.startswith("cy_dict"):
+    if is_cy_dict_type_name(type_name):
         return cy_dict_summary(valobj, None)
-    if type_name.startswith("cy_set"):
+    if is_cy_set_type_name(type_name):
         return cy_set_summary(valobj, None)
     if type_name.startswith("cy_tuple"):
         return cy_tuple_summary(valobj, None)
@@ -98,14 +116,14 @@ def format_sbvalue_inline(valobj: object, depth: int = 0) -> str:
 
 
 def cy_str_summary(valobj: object, _internal_dict: object) -> str:
-    """Format ``cy_str_t { ptr, len }`` as a quoted UTF-8 string literal."""
+    """Format stdlib ``str { data, len }`` as a quoted UTF-8 string literal."""
 
     decoded = decode_cy_str_from_valobj(valobj)
     return repr(decoded) if decoded is not None else "<uninitialized str>"
 
 
 def list_active_elements(valobj: object, limit: int) -> tuple[int, list[object]] | None:
-    """Read the initialized live elements of ``cy_list[T]``."""
+    """Read the initialized live elements of stdlib ``list[T]``."""
 
     non_synth = getattr_call(valobj, "GetNonSyntheticValue") or valobj
     vtype = getattr_call(non_synth, "GetType")
@@ -113,34 +131,25 @@ def list_active_elements(valobj: object, limit: int) -> tuple[int, list[object]]
         if int_from(getattr_call(non_synth, "GetValueAsUnsigned", 0)) == 0:
             return (0, [])
     base = deref_if_pointer(non_synth)
-    length = child_signed(base, "len", -1)
-    cap = child_signed(base, "cap", -1)
-    elem_size = child_signed(base, "elem_size", -1)
-    data_child = getattr_call(base, "GetChildMemberWithName", "data")
+    length = child_signed(base, "__len", -1)
+    cap = child_signed(base, "__cap", -1)
+    data_child = getattr_call(base, "GetChildMemberWithName", "__data")
     data_addr = int_from(getattr_call(data_child, "GetValueAsUnsigned", 0))
-    states_addr = child_unsigned(base, "elem_states", 0)
     if length < 0 or cap < length or cap > 1_000_000:
         return None
     if length == 0:
         return (0, [])
-    if data_addr == 0 or elem_size <= 0 or elem_size > 65536 or data_child is None:
+    if data_addr == 0:
         return None
 
-    elem_type = getattr_call(getattr_call(data_child, "GetType"), "GetPointeeType")
-    if elem_type is None or not bool(getattr_call(elem_type, "IsValid")):
+    pointee = _pointee_type_and_size(data_child)
+    if pointee is None:
         return None
+    elem_type, elem_size = pointee
 
-    proc = process_of(base)
     count = min(length, limit)
-    states = (
-        read_process_bytes(proc, states_addr, count)
-        if (proc is not None and states_addr != 0)
-        else None
-    )
     items: list[object] = []
     for idx in range(count):
-        if states is not None and idx < len(states) and states[idx] == 0:
-            continue
         item = getattr_call(
             base,
             "CreateValueFromAddress",
@@ -154,7 +163,7 @@ def list_active_elements(valobj: object, limit: int) -> tuple[int, list[object]]
 
 
 def cy_list_summary(valobj: object, _internal_dict: object) -> str:
-    """Format ``cy_list[T]`` as a ``[v0, v1, ...]`` preview summary."""
+    """Format stdlib ``list[T]`` as a ``[v0, v1, ...]`` preview summary."""
 
     parsed = list_active_elements(valobj, MAX_PREVIEW_ITEMS)
     if parsed is None:
@@ -167,7 +176,7 @@ def cy_list_summary(valobj: object, _internal_dict: object) -> str:
 
 
 class CyListSyntheticProvider:
-    """Provide ``[0]``, ``[1]``, ... synthetic children for ``cy_list[T]``."""
+    """Provide ``[0]``, ``[1]``, ... synthetic children for stdlib ``list[T]``."""
 
     valobj: object
     _items: list[object]
@@ -201,7 +210,7 @@ def dict_active_entries(
     valobj: object,
     limit: int,
 ) -> tuple[int, list[tuple[object, object]]] | None:
-    """Scan hash table slots with ``states == 1`` and extract ``(key_sbval, val_sbval)`` pairs."""
+    """Scan hash table slots with ``__states == 1`` and extract ``(key_sbval, val_sbval)`` pairs."""
 
     non_synth = getattr_call(valobj, "GetNonSyntheticValue") or valobj
     vtype = getattr_call(non_synth, "GetType")
@@ -209,36 +218,28 @@ def dict_active_entries(
         if int_from(getattr_call(non_synth, "GetValueAsUnsigned", 0)) == 0:
             return (0, [])
     base = deref_if_pointer(non_synth)
-    length = child_signed(base, "len", -1)
-    cap = child_signed(base, "cap", -1)
-    key_size = child_signed(base, "key_size", -1)
-    val_size = child_signed(base, "value_size", -1)
-    keys_child = getattr_call(base, "GetChildMemberWithName", "keys")
-    vals_child = getattr_call(base, "GetChildMemberWithName", "values")
+    length = child_signed(base, "__len", -1)
+    cap = child_signed(base, "__cap", -1)
+    keys_child = getattr_call(base, "GetChildMemberWithName", "__keys")
+    vals_child = getattr_call(base, "GetChildMemberWithName", "__values")
     keys_addr = int_from(getattr_call(keys_child, "GetValueAsUnsigned", 0))
     vals_addr = int_from(getattr_call(vals_child, "GetValueAsUnsigned", 0))
-    states_addr = child_unsigned(base, "states", 0)
+    states_addr = child_unsigned(base, "__states", 0)
 
     if length < 0 or cap < 0 or cap > MAX_HASH_CAP:
         return None
     if length == 0 or cap == 0:
         return (0, [])
-    if (
-        keys_addr == 0
-        or vals_addr == 0
-        or states_addr == 0
-        or key_size <= 0
-        or val_size <= 0
-        or keys_child is None
-        or vals_child is None
-    ):
+    if keys_addr == 0 or vals_addr == 0 or states_addr == 0:
         return None
 
-    key_type = getattr_call(getattr_call(keys_child, "GetType"), "GetPointeeType")
-    val_type = getattr_call(getattr_call(vals_child, "GetType"), "GetPointeeType")
+    key_pointee = _pointee_type_and_size(keys_child)
+    val_pointee = _pointee_type_and_size(vals_child)
     proc = process_of(base)
-    if key_type is None or val_type is None or proc is None:
+    if key_pointee is None or val_pointee is None or proc is None:
         return None
+    key_type, key_size = key_pointee
+    val_type, val_size = val_pointee
     states = read_process_bytes(proc, states_addr, cap)
     if states is None:
         return None
@@ -270,7 +271,7 @@ def dict_active_entries(
 
 
 def cy_dict_summary(valobj: object, _internal_dict: object) -> str:
-    """Format ``cy_dict[K, V]`` as a ``{k: v, ...}`` preview summary."""
+    """Format stdlib ``dict[K, V]`` as a ``{k: v, ...}`` preview summary."""
 
     parsed = dict_active_entries(valobj, MAX_PREVIEW_ITEMS)
     if parsed is None:
@@ -286,7 +287,7 @@ def cy_dict_summary(valobj: object, _internal_dict: object) -> str:
 
 
 class CyDictSyntheticProvider:
-    """Expose active ``[key] -> value`` synthetic children for ``cy_dict[K, V]``."""
+    """Expose active ``[key] -> value`` synthetic children for stdlib ``dict[K, V]``."""
 
     valobj: object
     _values: list[object]
@@ -323,22 +324,22 @@ def _set_active_elements(valobj: object, limit: int) -> tuple[int, list[object]]
         if int_from(getattr_call(non_synth, "GetValueAsUnsigned", 0)) == 0:
             return (0, [])
     base = deref_if_pointer(non_synth)
-    length = child_signed(base, "len", -1)
-    cap = child_signed(base, "cap", -1)
-    elem_size = child_signed(base, "elem_size", -1)
-    elems_child = getattr_call(base, "GetChildMemberWithName", "elems")
+    length = child_signed(base, "__len", -1)
+    cap = child_signed(base, "__cap", -1)
+    elems_child = getattr_call(base, "GetChildMemberWithName", "__elems")
     elems_addr = int_from(getattr_call(elems_child, "GetValueAsUnsigned", 0))
-    states_addr = child_unsigned(base, "states", 0)
+    states_addr = child_unsigned(base, "__states", 0)
     if length < 0 or cap < 0 or cap > MAX_HASH_CAP:
         return None
     if length == 0 or cap == 0:
         return (0, [])
-    if elems_addr == 0 or states_addr == 0 or elem_size <= 0 or elems_child is None:
+    if elems_addr == 0 or states_addr == 0:
         return None
-    elem_type = getattr_call(getattr_call(elems_child, "GetType"), "GetPointeeType")
+    pointee = _pointee_type_and_size(elems_child)
     proc = process_of(base)
-    if elem_type is None or proc is None:
+    if pointee is None or proc is None:
         return None
+    elem_type, elem_size = pointee
     states = read_process_bytes(proc, states_addr, cap)
     if states is None:
         return None
@@ -362,7 +363,7 @@ def _set_active_elements(valobj: object, limit: int) -> tuple[int, list[object]]
 
 
 def cy_set_summary(valobj: object, _internal_dict: object) -> str:
-    """Format ``cy_set[T]`` as a ``{v0, v1, ...}`` preview summary."""
+    """Format stdlib ``set[T]`` as a ``{v0, v1, ...}`` preview summary."""
 
     parsed = _set_active_elements(valobj, MAX_PREVIEW_ITEMS)
     if parsed is None:
@@ -377,7 +378,7 @@ def cy_set_summary(valobj: object, _internal_dict: object) -> str:
 
 
 class CySetSyntheticProvider:
-    """Expose live element synthetic children for ``cy_set[T]``."""
+    """Expose live element synthetic children for stdlib ``set[T]``."""
 
     valobj: object
     _items: list[object]

@@ -15,12 +15,18 @@ __all__: list[str] = [
     "deref_if_pointer",
     "getattr_call",
     "int_from",
+    "is_cy_dict_type_name",
+    "is_cy_list_type_name",
+    "is_cy_set_type_name",
+    "is_cy_str_type_name",
     "new_sb_error",
+    "normalize_dwarf_type_name",
     "process_of",
     "read_process_bytes",
     "resolve_cy_type_to_sbtype",
     "split_top_level_pipes",
     "target_of",
+    "unwrapped_cy_type_name",
 ]
 
 try:
@@ -135,21 +141,79 @@ def target_of(valobj: object) -> object | None:
     return getattr_call(valobj, "GetTarget")
 
 
+def normalize_dwarf_type_name(raw_name: str) -> str:
+    """Strip leading C-style ``const``/``struct``/``class`` qualifiers from a DWARF type name."""
+
+    name = raw_name.strip()
+    changed = True
+    while changed:
+        changed = False
+        for prefix in ("const ", "struct ", "class "):
+            if name.startswith(prefix):
+                name = name[len(prefix) :].strip()
+                changed = True
+    return name
+
+
+def is_cy_str_type_name(type_name: str) -> bool:
+    """Return whether a DWARF type name denotes Cy's stdlib ``str`` class."""
+
+    return normalize_dwarf_type_name(type_name) == "str"
+
+
+def is_cy_list_type_name(type_name: str) -> bool:
+    """Return whether a DWARF type name denotes an instantiated stdlib ``list[T]`` class."""
+
+    clean = normalize_dwarf_type_name(type_name)
+    return clean.startswith("list[") and clean.endswith("]")
+
+
+def is_cy_dict_type_name(type_name: str) -> bool:
+    """Return whether a DWARF type name denotes an instantiated stdlib ``dict[K, V]`` class."""
+
+    clean = normalize_dwarf_type_name(type_name)
+    return clean.startswith("dict[") and clean.endswith("]")
+
+
+def is_cy_set_type_name(type_name: str) -> bool:
+    """Return whether a DWARF type name denotes an instantiated stdlib ``set[T]`` class."""
+
+    clean = normalize_dwarf_type_name(type_name)
+    return clean.startswith("set[") and clean.endswith("]")
+
+
+def unwrapped_cy_type_name(valobj: object) -> str:
+    """Return the normalized DWARF type name, unwrapping ``ref[...]`` / ``cref[...]`` pointers."""
+
+    vtype = getattr_call(valobj, "GetType")
+    raw_name = str(getattr_call(vtype, "GetName") or "").strip()
+    clean = normalize_dwarf_type_name(raw_name)
+    if bool(getattr_call(vtype, "IsPointerType")) and (
+        clean.startswith(("ref[", "cref[")) or clean.endswith("*")
+    ):
+        pointee = getattr_call(vtype, "GetPointeeType")
+        if pointee is not None and bool(getattr_call(pointee, "IsValid")):
+            pointee_name = str(getattr_call(pointee, "GetName") or "").strip()
+            if pointee_name:
+                return normalize_dwarf_type_name(pointee_name)
+    return clean
+
+
 def decode_cy_str_from_valobj(valobj: object) -> str | None:
-    """Read and decode UTF-8 text from ``cy_str_t { ptr, len }``."""
+    """Read and decode UTF-8 text from stdlib ``str { data, len }``."""
 
     base = deref_if_pointer(valobj)
-    ptr = child_unsigned(base, "ptr", 0)
+    data_ptr = child_unsigned(base, "data", 0)
     length = child_signed(base, "len", -1)
     if length == 0:
         return ""
-    if length < 0 or length > 1_000_000 or ptr == 0:
+    if length < 0 or length > 1_000_000 or data_ptr == 0:
         return None
     proc = process_of(base)
     if proc is None:
         return None
     read_len = min(length, MAX_STR_BYTES)
-    raw = read_process_bytes(proc, ptr, read_len)
+    raw = read_process_bytes(proc, data_ptr, read_len)
     if raw is None:
         return None
     text = raw.decode("utf-8", errors="replace")
@@ -200,24 +264,11 @@ def resolve_cy_type_to_sbtype(target: object, cy_type: str) -> object | None:
         enum_val = getattr(LLDB_MODULE, basic_map[cy_type], None)  # noqa: B009
         if enum_val is not None:
             return getattr_call(target, "GetBasicType", enum_val)
-    if cy_type == "str":
-        return getattr_call(target, "FindFirstType", "cy_str_t")
-    if cy_type.startswith("list[") and cy_type.endswith("]"):
-        inner = cy_type[5:-1]
-        storage = getattr_call(target, "FindFirstType", f"cy_list_storage[{inner}]")
-        if storage is not None and bool(getattr_call(storage, "IsValid")):
-            return getattr_call(storage, "GetPointerType")
-    if cy_type.startswith("dict[") and cy_type.endswith("]"):
-        inner = cy_type[5:-1]
-        storage = getattr_call(target, "FindFirstType", f"cy_dict_storage[{inner}]")
-        if storage is not None and bool(getattr_call(storage, "IsValid")):
-            return getattr_call(storage, "GetPointerType")
-    if cy_type.startswith("set[") and cy_type.endswith("]"):
-        inner = cy_type[4:-1]
-        storage = getattr_call(target, "FindFirstType", f"cy_set_storage[{inner}]")
-        if storage is not None and bool(getattr_call(storage, "IsValid")):
-            return getattr_call(storage, "GetPointerType")
     found = getattr_call(target, "FindFirstType", cy_type)
     if found is not None and bool(getattr_call(found, "IsValid")):
         return found
+    if cy_type.startswith(("tuple[", "vref[", "variant[")):
+        prefixed = getattr_call(target, "FindFirstType", f"cy_{cy_type}")
+        if prefixed is not None and bool(getattr_call(prefixed, "IsValid")):
+            return prefixed
     return None

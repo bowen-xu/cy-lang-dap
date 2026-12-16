@@ -304,12 +304,19 @@ def test_manifest_purification_rules(tmp_path: Path) -> None:
     )
     assert loaded.classify_frame("__cy_module_deinit", None)[1] is True
     assert is_hidden_runtime_symbol("cy_throw") is True
+    assert is_hidden_runtime_symbol("std__std_raw_list_grow") is True
+    assert is_hidden_runtime_symbol("std__std_raw_dict_find_slot") is True
+    assert is_hidden_runtime_symbol("std__std_raw_set_drop") is True
     assert is_hidden_runtime_symbol("_dyld_start") is True
     assert is_hidden_variable_name("__dbg_self") is True
     assert is_hidden_variable_name("__cy_eh_slot") is True
     assert is_hidden_variable_name("total") is False
-    assert clean_dwarf_type_to_cy("cy_str_t") == "str"
-    assert clean_dwarf_type_to_cy("cy_list[int64]") == "list[int64]"
+    assert clean_dwarf_type_to_cy("str") == "str"
+    assert clean_dwarf_type_to_cy("struct str") == "str"
+    assert clean_dwarf_type_to_cy("list[int64]") == "list[int64]"
+    assert clean_dwarf_type_to_cy("dict[str, int64]") == "dict[str, int64]"
+    assert clean_dwarf_type_to_cy("set[int64]") == "set[int64]"
+    assert clean_dwarf_type_to_cy("cy_tuple[int64, str]") == "tuple[int64, str]"
     assert clean_dwarf_type_to_cy("cy_variant[int64 | str]") == "int64 | str"
 
 
@@ -396,16 +403,17 @@ def inspect_all(seed: int64) -> int64:
     greeting: str = "hi-cy"
     nums: list[int64] = [10, 20, 30]
     scores: dict[str, int64] = {"alice": 95, "bob": 88}
+    tags: set[int64] = {7, 11}
     choice: int64 | str = "branch-ok"
     pt = Point(seed, seed * 3)
     res = pt.shifted(4)
-    final_sum = res + nums[1]
+    final_sum = res + len(nums) + len(tags)
     return final_sum
 
 
 def main() -> int64:
     ans = inspect_all(5)
-    if ans == 29:
+    if ans == 14:
         return 0
     return 1
 """,
@@ -422,7 +430,7 @@ def main() -> int64:
             "setBreakpoints",
             {
                 "source": {"path": str(demo_cy)},
-                "breakpoints": [{"line": 11}, {"line": 22}],
+                "breakpoints": [{"line": 11}, {"line": 23}],
             },
         )
         assert bp_resp["success"] is True
@@ -497,14 +505,14 @@ def main() -> int64:
         )
         assert set_resp["success"] is True
 
-        # Continue to 2nd breakpoint: inspect_all line 22 (final_sum = res + nums[1]).
+        # Continue to 2nd breakpoint: inspect_all line 23 (final_sum = res + len(nums) + len(tags)).
         _ = client.request("continue", {"threadId": tid})
         _ = client.wait_event("stopped")
 
         st2 = client.request("stackTrace", {"threadId": tid})
         frames2 = cast(list[dict[str, object]], cast(dict[str, object], st2["body"])["stackFrames"])
         assert frames2[0]["name"] == "inspect_all"
-        assert frames2[0]["line"] == 22
+        assert frames2[0]["line"] == 23
         top_fid2 = int(cast(int, frames2[0]["id"]))
 
         scopes2 = client.request("scopes", {"frameId": top_fid2})
@@ -531,12 +539,17 @@ def main() -> int64:
         assert vars2["nums"]["type"] == "list[int64]"
         assert "[10, 20, 30]" in str(vars2["nums"]["value"])
         assert vars2["scores"]["type"] == "dict[str, int64]"
+        scores_val = str(vars2["scores"]["value"])
+        assert "'alice': 95" in scores_val and "'bob': 88" in scores_val
+        assert vars2["tags"]["type"] == "set[int64]"
+        tags_val = str(vars2["tags"]["value"])
+        assert "7" in tags_val and "11" in tags_val
         assert vars2["choice"]["type"] == "variant[int64, str]"
         assert "'branch-ok'" in str(vars2["choice"]["value"])
         # Because nx was changed to 15 in shifted, res should be 15.
         assert vars2["res"]["value"] == "15"
 
-        # Expand synthetic children of list[int64].
+        # Expand synthetic children of list[int64], dict[str, int64], and set[int64].
         nums_children = cast(
             list[dict[str, object]],
             cast(
@@ -549,6 +562,33 @@ def main() -> int64:
         )
         assert [str(c["value"]) for c in nums_children] == ["10", "20", "30"]
 
+        scores_children = cast(
+            list[dict[str, object]],
+            cast(
+                dict[str, object],
+                client.request(
+                    "variables",
+                    {"variablesReference": int(cast(int, vars2["scores"]["variablesReference"]))},
+                )["body"],
+            )["variables"],
+        )
+        assert {str(c["name"]): str(c["value"]) for c in scores_children} == {
+            "['alice']": "95",
+            "['bob']": "88",
+        }
+
+        tags_children = cast(
+            list[dict[str, object]],
+            cast(
+                dict[str, object],
+                client.request(
+                    "variables",
+                    {"variablesReference": int(cast(int, vars2["tags"]["variablesReference"]))},
+                )["body"],
+            )["variables"],
+        )
+        assert {str(c["value"]) for c in tags_children} == {"7", "11"}
+
         # Watch expressions: attribute access, indexing, negative index, dict lookup, and len().
         for expr, expected in (
             ("pt.y", "15"),
@@ -556,6 +596,8 @@ def main() -> int64:
             ("nums[-1]", "30"),
             ('scores["alice"]', "95"),
             ("len(nums)", "3"),
+            ("len(scores)", "2"),
+            ("len(tags)", "2"),
             ("len(greeting)", "5"),
         ):
             ev_res = client.request(
@@ -565,13 +607,13 @@ def main() -> int64:
             assert ev_res["success"] is True, f"Watch {expr} failed: {ev_res}"
             assert cast(dict[str, object], ev_res["body"])["result"] == expected
 
-        # Step next: stop cleanly at line 23 (return final_sum) without entering RAII cleanup.
+        # Step next: stop cleanly at line 24 (return final_sum) without entering RAII cleanup.
         _ = client.request("next", {"threadId": tid})
         _ = client.wait_event("stopped")
         st3 = client.request("stackTrace", {"threadId": tid})
         frames3 = cast(list[dict[str, object]], cast(dict[str, object], st3["body"])["stackFrames"])
         assert frames3[0]["name"] == "inspect_all"
-        assert frames3[0]["line"] == 23
+        assert frames3[0]["line"] == 24
 
         _ = client.request("continue", {"threadId": tid})
         _ = client.wait_event("terminated")
