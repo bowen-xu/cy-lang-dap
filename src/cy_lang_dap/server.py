@@ -4,13 +4,24 @@ from __future__ import annotations
 
 import os
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Final, cast
 
 from cy_lang_dap.backend_session import LldbDapSessionBridge
+from cy_lang_dap.build_progress import (
+    BUILD_PROGRESS_ID,
+    BuildProgressTracker,
+    PartialEvent,
+    build_failure_events,
+    summarize_build_failure,
+)
 from cy_lang_dap.compiler_driver import (
+    BuildCancellation,
+    CyDebugBuildCancelled,
     CyDebugBuildError,
+    DebugBuildArtifact,
     build_cy_debug_target,
     discover_compiler_root,
     discover_lldb_dap,
@@ -26,6 +37,11 @@ __all__: list[str] = [
 
 ADAPTER_NAME: Final[str] = "cy-lang-dap"
 ADAPTER_VERSION: Final[str] = "0.1.0"
+
+# Upper bound on how long session teardown waits for a cancelled build to unwind.
+_LAUNCH_JOIN_TIMEOUT: Final[float] = 2.0
+
+_LAUNCH_CANCELLED_MESSAGE: Final[str] = "已取消 Cy 调试构建"
 
 _PASSTHROUGH_COMMANDS: Final[frozenset[str]] = frozenset(
     {
@@ -48,6 +64,7 @@ def default_cy_dap_capabilities() -> dict[str, object]:
         "supportsEvaluateForHovers": True,
         "supportsSetVariable": True,
         "supportsExceptionInfoRequest": True,
+        "supportsCancelRequest": True,
         "supportsTerminateRequest": False,
         "supportsRestartRequest": False,
         "supportsConditionalBreakpoints": True,
@@ -72,6 +89,21 @@ def default_cy_dap_capabilities() -> dict[str, object]:
     }
 
 
+@dataclass(frozen=True, slots=True)
+class _LaunchRequest:
+    """Bundle everything the launch thread needs after ``_handle_launch`` has returned."""
+
+    request_seq: int
+    arguments: Mapping[str, object]
+    program_path: Path
+    resolved_cwd: str
+    cache_dir: Path | None
+    compiler_root: Path | None
+    lldb_dap_path: Path | None
+    tracker: BuildProgressTracker
+    cancellation: BuildCancellation
+
+
 class CyDebugAdapterServer:
     """Manage request dispatch, ``-g`` auto-build, and backend lifecycle for a Cy DAP session."""
 
@@ -80,7 +112,7 @@ class CyDebugAdapterServer:
     _next_seq: int
     _next_bp_id: int
     _should_exit: bool
-    _writer_lock: threading.Lock
+    _writer_lock: threading.RLock
     _state_lock: threading.Lock
     _active_writer: BinaryIO | None
     _bridge: LldbDapSessionBridge | None
@@ -96,6 +128,9 @@ class CyDebugAdapterServer:
     _pending_config_done_seqs: list[int]
     _pending_reverse_requests: dict[int, int]
     _launched_source_path: str
+    _launch_cancellation: BuildCancellation | None
+    _pending_launch_seq: int | None
+    _launch_thread: threading.Thread | None
 
     def __init__(
         self,
@@ -108,7 +143,8 @@ class CyDebugAdapterServer:
         self._next_seq = 1
         self._next_bp_id = 1
         self._should_exit = False
-        self._writer_lock = threading.Lock()
+        # Reentrant, so a message can be built and sent under one lock hold (``_emit_locked``).
+        self._writer_lock = threading.RLock()
         self._state_lock = threading.Lock()
         self._active_writer = None
         self._bridge = None
@@ -124,6 +160,9 @@ class CyDebugAdapterServer:
         self._pending_config_done_seqs = []
         self._pending_reverse_requests = {}
         self._launched_source_path = ""
+        self._launch_cancellation = None
+        self._pending_launch_seq = None
+        self._launch_thread = None
 
     def serve_streams(self, reader: BinaryIO, writer: BinaryIO) -> None:
         """Run the full-duplex DAP message loop on the given byte streams until session exit."""
@@ -138,6 +177,10 @@ class CyDebugAdapterServer:
                 for item in outgoing:
                     self._send_to_client(item)
         finally:
+            # A build may still be running on the launch thread; stop it before the streams
+            # close so no orphaned compiler outlives this session.
+            self._cancel_launch_build()
+            self._join_launch_thread()
             self._close_bridge()
             self._active_writer = None
 
@@ -235,8 +278,12 @@ class CyDebugAdapterServer:
         if command == "configurationDone":
             return self._handle_configuration_done(request_seq)
 
+        if command == "cancel":
+            return [self._handle_cancel(request_seq, arguments)]
+
         if command == "disconnect":
             self._should_exit = True
+            self._cancel_launch_build()
             with self._state_lock:
                 bridge = self._bridge
             if bridge is not None:
@@ -248,6 +295,7 @@ class CyDebugAdapterServer:
             return [self._make_response(request_seq=request_seq, command=command)]
 
         if command == "terminate":
+            build_pending = self._cancel_launch_build()
             with self._state_lock:
                 bridge = self._bridge
             if bridge is not None:
@@ -256,7 +304,8 @@ class CyDebugAdapterServer:
                     emit_terminated_event=True,
                 )
                 self._close_bridge()
-            else:
+            elif not build_pending:
+                # A pending build ends the session itself once the compiler has stopped.
                 self._send_to_client(self._make_event("terminated", {}))
             return [self._make_response(request_seq=request_seq, command=command)]
 
@@ -469,29 +518,129 @@ class CyDebugAdapterServer:
             else self.lldb_dap_path
         )
 
-        try:
-            root = discover_compiler_root(explicit_root)
-            lldb_dap = discover_lldb_dap(explicit_lldb_dap)
-            artifact = build_cy_debug_target(
-                program_path,
-                compiler_root=root,
-                cache_dir=cache_dir,
-            )
-        except CyDebugBuildError as err:
-            err_msg = str(err)
-            return [
-                self._make_event(
-                    "output",
-                    {"category": "stderr", "output": f"Cy 调试构建失败:\n{err_msg}\n"},
-                ),
-                self._make_error_response(
-                    request_seq=request_seq,
-                    command="launch",
-                    error_message=err_msg,
-                ),
-                self._make_event("terminated"),
-            ]
+        # The build is acknowledged before any toolchain discovery or compilation can block, so
+        # the client shows progress right after the launch and can cancel while the build runs.
+        tracker = BuildProgressTracker(
+            source_name=program_path.name,
+            progress_enabled=bool(self._client_init_args.get("supportsProgressReporting", False)),
+            emit=self._emit_partial_event,
+        )
+        launch = _LaunchRequest(
+            request_seq=request_seq,
+            arguments=arguments,
+            program_path=program_path,
+            resolved_cwd=resolved_cwd,
+            cache_dir=cache_dir,
+            compiler_root=explicit_root,
+            lldb_dap_path=explicit_lldb_dap,
+            tracker=tracker,
+            cancellation=BuildCancellation(),
+        )
+        # The start events go out before the thread exists, so no update can overtake the
+        # progress start it belongs to.
+        for partial_event in tracker.start_events():
+            self._emit_partial_event(partial_event)
+        launch_thread = threading.Thread(
+            target=self._run_launch,
+            args=(launch,),
+            name="cy-dap-launch",
+            daemon=True,
+        )
+        with self._state_lock:
+            self._launch_cancellation = launch.cancellation
+            self._pending_launch_seq = request_seq
+            self._launch_thread = launch_thread
+        launch_thread.start()
+        return []
 
+    def _run_launch(self, launch: _LaunchRequest) -> None:
+        """Build the program and start ``lldb-dap``; runs on the ``cy-dap-launch`` thread."""
+
+        try:
+            self._build_and_start(launch)
+        except CyDebugBuildCancelled:
+            self._abandon_launch(launch)
+        except CyDebugBuildError as err:
+            self._fail_launch(launch, err)
+        except Exception as exc:
+            # Nothing else may reach here in practice, but a thread has no caller to hand an
+            # unhandled failure to, and the client must not wait on the launch forever.
+            self._fail_launch(launch, CyDebugBuildError(f"{type(exc).__name__}: {exc}"))
+
+    def _build_and_start(self, launch: _LaunchRequest) -> None:
+        """Compile the program, report the build, and hand the executable to the backend."""
+
+        root = discover_compiler_root(launch.compiler_root)
+        lldb_dap = discover_lldb_dap(launch.lldb_dap_path)
+        artifact = build_cy_debug_target(
+            launch.program_path,
+            compiler_root=root,
+            cache_dir=launch.cache_dir,
+            on_stage=launch.tracker.on_stage,
+            cancellation=launch.cancellation,
+            diagnostics=True,
+        )
+        self._release_launch_build(launch)
+        if self._should_exit:
+            # The client left while the compiler was finishing; nothing is left to start.
+            return
+        for partial_event in launch.tracker.finish_events():
+            self._emit_partial_event(partial_event)
+        self._emit_compiler_output(artifact.output_lines)
+        self._start_backend_session(launch, lldb_dap=lldb_dap, artifact=artifact)
+
+    def _fail_launch(self, launch: _LaunchRequest, error: CyDebugBuildError) -> None:
+        """Report a failed build and end the session.
+
+        The Debug Console receives every located error, while the ``launch`` response carries
+        only a short summary, which is the text the client shows in its error popup.
+        """
+
+        self._release_launch_build(launch)
+        self._close_bridge()
+        for partial_event in launch.tracker.finish_events(failed=True):
+            self._emit_partial_event(partial_event)
+        for partial_event in build_failure_events(error):
+            self._emit_partial_event(partial_event)
+        self._emit_error_response(
+            request_seq=launch.request_seq,
+            command="launch",
+            error_message=summarize_build_failure(error),
+        )
+        self._emit_event("terminated")
+
+    def _abandon_launch(self, launch: _LaunchRequest) -> None:
+        """End the session after a cancelled build without raising an error popup."""
+
+        self._release_launch_build(launch)
+        for partial_event in launch.tracker.finish_events(cancelled=True):
+            self._emit_partial_event(partial_event)
+        # The launch request is still owed a response, but the user cancelled on purpose.
+        self._emit_error_response(
+            request_seq=launch.request_seq,
+            command="launch",
+            error_message=_LAUNCH_CANCELLED_MESSAGE,
+            error_body={
+                "id": 0,
+                "format": _LAUNCH_CANCELLED_MESSAGE,
+                "showUser": False,
+            },
+        )
+        self._emit_event("terminated")
+
+    def _start_backend_session(
+        self,
+        launch: _LaunchRequest,
+        *,
+        lldb_dap: Path,
+        artifact: DebugBuildArtifact,
+    ) -> None:
+        """Start ``lldb-dap`` for a built program and run the handshake on its own thread."""
+
+        arguments = launch.arguments
+        request_seq = launch.request_seq
+        program_path = launch.program_path
+        resolved_cwd = launch.resolved_cwd
         raw_prog_args = arguments.get("args")
         prog_args = (
             [str(a) for a in raw_prog_args]
@@ -602,7 +751,99 @@ class CyDebugAdapterServer:
             name="cy-dap-launch-handshake",
             daemon=True,
         ).start()
-        return []
+
+    def _handle_cancel(
+        self,
+        request_seq: int,
+        arguments: Mapping[str, object],
+    ) -> dict[str, object]:
+        """Stop the debug build targeted by a ``cancel`` request."""
+
+        raw_request_id = arguments.get("requestId")
+        targets_build = arguments.get("progressId") == BUILD_PROGRESS_ID or (
+            isinstance(raw_request_id, int) and raw_request_id == self._pending_launch_seq
+        )
+        if targets_build:
+            self._cancel_launch_build()
+        return self._make_response(request_seq=request_seq, command="cancel")
+
+    def _cancel_launch_build(self) -> bool:
+        """Kill a running debug build, if any.
+
+        Returns:
+            Whether a build was pending. The launch thread then ends the session by itself.
+        """
+
+        with self._state_lock:
+            cancellation = self._launch_cancellation
+        if cancellation is None:
+            return False
+        cancellation.cancel()
+        return True
+
+    def _join_launch_thread(self) -> None:
+        """Wait briefly for the launch thread to unwind before the streams close."""
+
+        with self._state_lock:
+            thread = self._launch_thread
+        if thread is not None:
+            thread.join(_LAUNCH_JOIN_TIMEOUT)
+
+    def _release_launch_build(self, launch: _LaunchRequest) -> None:
+        """Forget a finished build so that later cancel requests have nothing to kill."""
+
+        with self._state_lock:
+            if self._launch_cancellation is launch.cancellation:
+                self._launch_cancellation = None
+            if self._pending_launch_seq == launch.request_seq:
+                self._pending_launch_seq = None
+
+    def _emit_compiler_output(self, output_lines: tuple[str, ...]) -> None:
+        """Forward compiler lines other than the ``Built:`` status line to the Debug Console."""
+
+        for line in output_lines:
+            if not line.startswith("Built: "):
+                self._emit_event("output", {"category": "console", "output": f"{line}\n"})
+
+    def _emit_partial_event(self, partial_event: PartialEvent) -> None:
+        """Send one ``(event name, body)`` pair produced by the build progress tracker."""
+
+        event, body = partial_event
+        self._emit_event(event, body)
+
+    def _emit_event(self, event: str, body: Mapping[str, object] | None = None) -> None:
+        """Build and send an event from any thread; see ``_emit_locked``."""
+
+        self._emit_locked(lambda: self._make_event(event, body))
+
+    def _emit_error_response(
+        self,
+        *,
+        request_seq: int,
+        command: str,
+        error_message: str,
+        error_body: Mapping[str, object] | None = None,
+    ) -> None:
+        """Build and send an error response from any thread; see ``_emit_locked``."""
+
+        self._emit_locked(
+            lambda: self._make_error_response(
+                request_seq=request_seq,
+                command=command,
+                error_message=error_message,
+                error_body=error_body,
+            )
+        )
+
+    def _emit_locked(self, build: Callable[[], dict[str, object]]) -> None:
+        """Send a built message under the lock that allocated its sequence number.
+
+        The launch thread and the reader thread send concurrently during a build; allocating and
+        writing in one lock hold keeps sequence numbers increasing on the wire.
+        """
+
+        with self._writer_lock:
+            self._send_to_client(build())
 
     def _emit_async_from_bridge(self, partial_event: Mapping[str, object]) -> None:
         event_name = str(partial_event.get("event", ""))
@@ -637,7 +878,12 @@ class CyDebugAdapterServer:
         if writer is None:
             return
         with self._writer_lock:
-            write_dap_message(writer, payload)
+            try:
+                write_dap_message(writer, payload)
+            except (OSError, ValueError):
+                # The client closed the stream while a background thread was still reporting;
+                # there is nobody left to deliver to.
+                return
 
     def _close_bridge(self) -> None:
         with self._state_lock:
@@ -708,8 +954,9 @@ class CyDebugAdapterServer:
         request_seq: int,
         command: str,
         error_message: str,
+        error_body: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "seq": self._allocate_seq(),
             "type": "response",
             "request_seq": request_seq,
@@ -717,6 +964,9 @@ class CyDebugAdapterServer:
             "command": command,
             "message": error_message,
         }
+        if error_body is not None:
+            payload["body"] = {"error": dict(error_body)}
+        return payload
 
     def _make_event(
         self,

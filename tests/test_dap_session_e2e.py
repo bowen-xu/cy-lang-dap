@@ -2,222 +2,20 @@
 
 from __future__ import annotations
 
-import errno
-import io
 import json
-import os
-import pty
-import queue
-import subprocess
-import sys
-import threading
+import re
 import time
-from collections.abc import Mapping
 from pathlib import Path
-from typing import BinaryIO, cast
+from typing import cast
 
 from cy_lang_dap import (
-    CyDebugAdapterServer,
     clean_dwarf_type_to_cy,
-    encode_dap_message,
     is_hidden_runtime_symbol,
     is_hidden_variable_name,
     load_debug_manifest,
-    read_dap_message,
-    write_dap_message,
 )
 from cy_lang_dap.launcher import LLDB_CLEAR_SEQUENCE, inject_no_redirect_stdio_flag
-
-
-class _DapTestClient:
-    """Lightweight test client driving a ``python -m cy_lang_dap --stdio`` subprocess."""
-
-    proc: subprocess.Popen[bytes]
-    _seq: int
-    _responses: dict[int, dict[str, object]]
-    _events: queue.Queue[dict[str, object]]
-    _cond: threading.Condition
-    terminal_children: list[subprocess.Popen[bytes]]
-    last_run_in_terminal: dict[str, object]
-    all_events: list[dict[str, object]]
-    pty_output: bytearray
-    _use_pty: bool
-    _pty_masters: list[int]
-
-    def __init__(self, *, use_pty: bool = False) -> None:
-        dap_root = Path(__file__).resolve().parents[1]
-        repo_root = dap_root.parent
-        env = {
-            "PATH": "/opt/homebrew/opt/llvm/bin:/opt/homebrew/bin:/usr/bin:/bin",
-            "PYTHONPATH": f"{dap_root / 'src'}:{repo_root}",
-            "HOME": str(Path.home()),
-        }
-        self.proc = subprocess.Popen(
-            [sys.executable, "-m", "cy_lang_dap", "--stdio"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=str(repo_root),
-            env=env,
-        )
-        self._seq = 1
-        self._responses = {}
-        self._events = queue.Queue()
-        self._cond = threading.Condition()
-        self.terminal_children = []
-        self.last_run_in_terminal = {}
-        self.all_events = []
-        self.pty_output = bytearray()
-        self._use_pty = use_pty
-        self._pty_masters = []
-        threading.Thread(target=self._reader, daemon=True).start()
-
-    def _reader(self) -> None:
-        assert self.proc.stdout is not None
-        stream = cast(BinaryIO, self.proc.stdout)
-        while True:
-            msg = read_dap_message(stream)
-            if msg is None:
-                break
-            if msg.get("type") == "response":
-                rseq = msg.get("request_seq")
-                if isinstance(rseq, int):
-                    with self._cond:
-                        self._responses[rseq] = msg
-                        self._cond.notify_all()
-            elif msg.get("type") == "event":
-                self.all_events.append(msg)
-                self._events.put(msg)
-            elif msg.get("type") == "request" and msg.get("command") == "runInTerminal":
-                self._handle_run_in_terminal(msg)
-
-    def _handle_run_in_terminal(self, req: Mapping[str, object]) -> None:
-        assert self.proc.stdin is not None
-        raw_args = req.get("arguments")
-        args_map = cast(Mapping[str, object], raw_args) if isinstance(raw_args, Mapping) else {}
-        self.last_run_in_terminal = dict(args_map)
-        cmd_list = [str(x) for x in cast(list[object], args_map.get("args", []))]
-        cwd = str(args_map.get("cwd") or Path.cwd())
-        if self._use_pty and os.name != "nt":
-            master_fd, slave_fd = pty.openpty()
-            self._pty_masters.append(master_fd)
-            echoed = f"(cylang) user@host % /usr/bin/env {' '.join(cmd_list)}\r\n".encode()
-            self.pty_output.extend(echoed)
-            child_env = dict(os.environ)
-            child_env["TERM"] = "xterm-256color"
-            child = subprocess.Popen(
-                cmd_list,
-                cwd=cwd,
-                stdin=slave_fd,
-                stdout=slave_fd,
-                stderr=slave_fd,
-                env=child_env,
-                close_fds=True,
-            )
-            os.close(slave_fd)
-
-            def _drain_pty(fd: int) -> None:
-                while True:
-                    try:
-                        data = os.read(fd, 4096)
-                    except OSError as err:
-                        if err.errno in (errno.EIO, errno.EBADF):
-                            break
-                        break
-                    if not data:
-                        break
-                    self.pty_output.extend(data)
-
-            threading.Thread(target=_drain_pty, args=(master_fd,), daemon=True).start()
-        else:
-            child = subprocess.Popen(
-                cmd_list,
-                cwd=cwd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-        self.terminal_children.append(child)
-        seq = self._seq
-        self._seq += 1
-        write_dap_message(
-            cast(BinaryIO, self.proc.stdin),
-            {
-                "seq": seq,
-                "type": "response",
-                "request_seq": req.get("seq", 0),
-                "success": True,
-                "command": "runInTerminal",
-                "body": {"shellProcessId": child.pid},
-            },
-        )
-
-    def send(self, command: str, arguments: Mapping[str, object] | None = None) -> int:
-        assert self.proc.stdin is not None
-        seq = self._seq
-        self._seq += 1
-        write_dap_message(
-            cast(BinaryIO, self.proc.stdin),
-            {
-                "seq": seq,
-                "type": "request",
-                "command": command,
-                "arguments": dict(arguments or {}),
-            },
-        )
-        return seq
-
-    def wait_response(self, req_seq: int, timeout: float = 20.0) -> dict[str, object]:
-        deadline = time.monotonic() + timeout
-        with self._cond:
-            while req_seq not in self._responses:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    raise TimeoutError(f"Timed out waiting for response to seq={req_seq}")
-                _ = self._cond.wait(timeout=rem)
-            return self._responses.pop(req_seq)
-
-    def request(
-        self,
-        command: str,
-        arguments: Mapping[str, object] | None = None,
-        *,
-        timeout: float = 20.0,
-    ) -> dict[str, object]:
-        seq = self.send(command, arguments)
-        return self.wait_response(seq, timeout=timeout)
-
-    def wait_event(self, event_name: str, timeout: float = 20.0) -> dict[str, object]:
-        deadline = time.monotonic() + timeout
-        while True:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                raise TimeoutError(f"Timed out waiting for event {event_name!r}")
-            try:
-                ev = self._events.get(timeout=rem)
-            except queue.Empty as err:
-                raise TimeoutError(f"Timed out waiting for event {event_name!r}") from err
-            if ev.get("event") == event_name:
-                return ev
-
-    def close(self) -> None:
-        if self.proc.poll() is None:
-            try:
-                _ = self.request("disconnect", {}, timeout=3.0)
-            except (OSError, TimeoutError):
-                pass
-            try:
-                _ = self.proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-        for child in self.terminal_children:
-            if child.poll() is None:
-                child.kill()
-        for fd in self._pty_masters:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+from dap_test_client import DapTestClient
 
 
 def test_inject_no_redirect_stdio_flag_preserves_explicit_stdio() -> None:
@@ -320,54 +118,203 @@ def test_manifest_purification_rules(tmp_path: Path) -> None:
     assert clean_dwarf_type_to_cy("cy_variant[int64 | str]") == "int64 | str"
 
 
-def test_launch_compile_error_terminates_cleanly(tmp_path: Path) -> None:
-    """When the target ``.cy`` fails to compile, ``launch`` reports errors and exits cleanly."""
+def _located_outputs(events: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Return the bodies of ``output`` events that carry a source location."""
+
+    return [
+        cast(dict[str, object], event["body"])
+        for event in events
+        if event.get("event") == "output"
+        and "source" in cast(dict[str, object], event.get("body", {}))
+    ]
+
+
+def _progress_updates(events: list[dict[str, object]]) -> list[str]:
+    """Return the status-bar texts of the ``progressUpdate`` events, in order."""
+
+    return [
+        str(cast(dict[str, object], event["body"])["message"])
+        for event in events
+        if event.get("event") == "progressUpdate"
+    ]
+
+
+def _console_outputs(events: list[dict[str, object]]) -> list[str]:
+    """Return the texts of all ``output`` events, in order."""
+
+    return [
+        str(cast(dict[str, object], event["body"])["output"])
+        for event in events
+        if event.get("event") == "output"
+    ]
+
+
+def test_launch_compile_error_reports_progress_and_located_diagnostics(tmp_path: Path) -> None:
+    """A failing build shows cancellable progress, then located errors, then a clean end."""
 
     bad_cy = tmp_path / "broken.cy"
     _ = bad_cy.write_text("def main() -> int64:\n    return unknown_var\n", encoding="utf-8")
+    located_line = f"{bad_cy.resolve()}:2:5: error: Undefined name: unknown_var"
 
-    req_bytes = b"".join(
-        [
-            encode_dap_message(
-                {
-                    "seq": 1,
-                    "type": "request",
-                    "command": "initialize",
-                    "arguments": {"adapterID": "cy"},
-                }
-            ),
-            encode_dap_message(
-                {
-                    "seq": 2,
-                    "type": "request",
-                    "command": "launch",
-                    "arguments": {"program": str(bad_cy)},
-                }
-            ),
-            encode_dap_message(
-                {
-                    "seq": 3,
-                    "type": "request",
-                    "command": "disconnect",
-                    "arguments": {},
-                }
-            ),
-        ]
-    )
-    reader = io.BytesIO(req_bytes)
-    writer = io.BytesIO()
-    server = CyDebugAdapterServer()
-    server.serve_streams(reader, writer)
+    client = DapTestClient()
+    try:
+        init_resp = client.request(
+            "initialize", {"adapterID": "cy", "supportsProgressReporting": True}
+        )
+        assert init_resp["success"] is True
+        assert cast(dict[str, object], init_resp["body"])["supportsCancelRequest"] is True
 
-    buf = io.BytesIO(writer.getvalue())
-    msgs: list[dict[str, object]] = []
-    while (m := read_dap_message(buf)) is not None:
-        msgs.append(m)
+        launch_seq = client.send("launch", {"program": str(bad_cy)})
+        launch_resp = client.wait_response(launch_seq)
+        _ = client.wait_event("terminated")
+        events = list(client.all_events)
+    finally:
+        client.close()
 
-    launch_resp = next(m for m in msgs if m.get("command") == "launch")
+    # The popup only carries the first located error and points at the Debug Console.
     assert launch_resp["success"] is False
-    assert "unknown_var" in str(launch_resp.get("message", ""))
-    assert any(m.get("event") == "terminated" for m in msgs)
+    message = str(launch_resp.get("message", ""))
+    assert f"Cy 调试构建失败: {located_line}" in message
+    assert "Debug Console" in message
+
+    names = [str(event.get("event")) for event in events]
+    start = names.index("progressStart")
+    end = names.index("progressEnd")
+    failed = names.index("cyBuildFailed")
+    assert names[start - 1] == "output"
+    assert start < end < failed
+    assert names[-1] == "terminated"
+    assert all(name == "progressUpdate" for name in names[start + 1 : end])
+    start_body = cast(dict[str, object], events[start]["body"])
+    assert start_body["progressId"] == "cy-build"
+    assert start_body["cancellable"] is True
+    updates = _progress_updates(events)
+    assert any("语义分析" in text for text in updates), updates
+    assert cast(dict[str, object], events[end]["body"])["message"] == "构建失败"
+
+    # Every error is an ``output`` event with a location, which the console renders as a link.
+    located = _located_outputs(events)
+    assert len(located) == 1
+    assert located[0]["category"] == "stderr"
+    assert located[0]["output"] == f"{located_line}\n"
+    assert located[0]["line"] == 2
+    assert located[0]["column"] == 5
+    assert located[0]["source"] == {"name": "broken.cy", "path": str(bad_cy.resolve())}
+
+    failed_body = cast(dict[str, object], events[failed]["body"])
+    assert cast(list[dict[str, object]], failed_body["diagnostics"]) == [
+        {
+            "path": str(bad_cy.resolve()),
+            "line": 2,
+            "column": 5,
+            "message": "Undefined name: unknown_var",
+        }
+    ]
+
+
+def test_e2e_launch_streams_build_progress_for_real_program(tmp_path: Path) -> None:
+    """A real ``-g`` build reaches the client as stage updates before the debuggee starts."""
+
+    hello_cy = tmp_path / "progress.cy"
+    _ = hello_cy.write_text("def main() -> int64:\n    return 0\n", encoding="utf-8")
+
+    client = DapTestClient()
+    build_events: list[dict[str, object]] = []
+    try:
+        _ = client.request("initialize", {"adapterID": "cy", "supportsProgressReporting": True})
+        launch_seq = client.send(
+            "launch",
+            {
+                "program": str(hello_cy),
+                "console": "internalConsole",
+                "buildCacheDir": str(tmp_path / ".cache"),
+            },
+        )
+        # The build is reported while it runs, before the launch response exists.
+        build_events = client.wait_until(
+            lambda events: (
+                "progressEnd" in [e.get("event") for e in events]
+                and any("构建完成" in text for text in _console_outputs(events))
+            )
+        )
+        _ = client.request("configurationDone", {})
+        launch_resp = client.wait_response(launch_seq)
+        if not bool(launch_resp.get("success", False)):
+            if not _ptrace_blocked(str(launch_resp.get("message", ""))):
+                raise AssertionError(f"launch failed: {launch_resp}")
+        else:
+            _ = client.wait_event("terminated")
+    finally:
+        client.close()
+
+    names = [str(event.get("event")) for event in build_events]
+    start = names.index("progressStart")
+    end = names.index("progressEnd")
+    assert names[start - 1] == "output"
+    assert all(name == "progressUpdate" for name in names[start + 1 : end])
+    updates = _progress_updates(build_events)
+    for label in ("语义分析", "生成 LLVM IR", "链接可执行文件"):
+        assert any(label in text for text in updates), updates
+    assert len(set(updates)) == len(updates), updates
+    assert cast(dict[str, object], build_events[end]["body"])["message"] == "构建完成"
+
+    # The console summarizes the build; raw markers and the ``Built:`` status line stay hidden.
+    console = _console_outputs(build_events)
+    assert console[0] == "Cy: 正在编译 progress.cy …\n"
+    assert re.fullmatch(r"Cy: 构建完成（\d+\.\d\d 秒），正在启动调试器 …\n", console[-1])
+    assert all("##cy-progress##" not in text for text in console)
+    assert not any(text.startswith("Built:") for text in console)
+
+
+def test_e2e_second_launch_reports_an_up_to_date_build(tmp_path: Path) -> None:
+    """Relaunching an unchanged program skips compilation; the compiler's build driver says so."""
+
+    cached_cy = tmp_path / "cached.cy"
+    _ = cached_cy.write_text("def main() -> int64:\n    return 0\n", encoding="utf-8")
+    build_cache = str(tmp_path / ".cache")
+
+    def launch_once() -> list[dict[str, object]]:
+        # Every F5 starts a fresh adapter session; only the build cache is shared.
+        client = DapTestClient()
+        try:
+            _ = client.request("initialize", {"adapterID": "cy", "supportsProgressReporting": True})
+            launch_seq = client.send(
+                "launch",
+                {
+                    "program": str(cached_cy),
+                    "console": "internalConsole",
+                    "buildCacheDir": build_cache,
+                },
+            )
+            events = client.wait_until(
+                lambda seen: (
+                    "progressEnd" in [e.get("event") for e in seen]
+                    and any("构建完成" in text for text in _console_outputs(seen))
+                )
+            )
+            _ = client.request("configurationDone", {})
+            launch_resp = client.wait_response(launch_seq)
+            if bool(launch_resp.get("success", False)):
+                _ = client.wait_event("terminated")
+            elif not _ptrace_blocked(str(launch_resp.get("message", ""))):
+                raise AssertionError(f"launch failed: {launch_resp}")
+        finally:
+            client.close()
+        return events
+
+    first = launch_once()
+    second = launch_once()
+
+    first_end = [str(e.get("event")) for e in first].index("progressEnd")
+    assert any("语义分析" in text for text in _progress_updates(first[:first_end]))
+
+    # The second launch reuses the first build's artifacts: one update, no compile stages.
+    names = [str(e.get("event")) for e in second]
+    start = names.index("progressStart")
+    end = names.index("progressEnd")
+    assert all(name == "progressUpdate" for name in names[start + 1 : end])
+    assert _progress_updates(second) == ["cached.cy 已是最新，跳过编译"]
+    assert cast(dict[str, object], second[end]["body"])["message"] == "构建完成"
 
 
 def _ptrace_blocked(err_text: str) -> bool:
@@ -420,7 +367,7 @@ def main() -> int64:
         encoding="utf-8",
     )
 
-    client = _DapTestClient()
+    client = DapTestClient()
     try:
         init_resp = client.request("initialize", {"adapterID": "cy"})
         assert init_resp["success"] is True
@@ -474,9 +421,7 @@ def main() -> int64:
         assert not any("Register" in s for s in scope_names1)
 
         locals_ref1 = next(
-            int(cast(int, s["variablesReference"]))
-            for s in scope_list1
-            if s["name"] == "Locals"
+            int(cast(int, s["variablesReference"])) for s in scope_list1 if s["name"] == "Locals"
         )
         vars1_resp = client.request("variables", {"variablesReference": locals_ref1})
         vars1 = {
@@ -643,7 +588,7 @@ def main() -> int64:
     )
 
     # Case 1: uncaught only (default) -> skip caught-safely and stop at fatal-uncaught.
-    client1 = _DapTestClient()
+    client1 = DapTestClient()
     try:
         _ = client1.request("initialize", {"adapterID": "cy"})
         _ = client1.wait_event("initialized")
@@ -674,7 +619,7 @@ def main() -> int64:
         client1.close()
 
     # Case 2: raised enabled -> stop immediately on first raise ValueError("caught-safely").
-    client2 = _DapTestClient()
+    client2 = DapTestClient()
     try:
         _ = client2.request("initialize", {"adapterID": "cy"})
         _ = client2.wait_event("initialized")
@@ -730,7 +675,7 @@ def main() -> int64:
         encoding="utf-8",
     )
 
-    client = _DapTestClient()
+    client = DapTestClient()
     try:
         init_resp = client.request(
             "initialize",
@@ -800,7 +745,7 @@ def main() -> int64:
         encoding="utf-8",
     )
 
-    client = _DapTestClient(use_pty=True)
+    client = DapTestClient(use_pty=True)
     try:
         _ = client.request(
             "initialize",
@@ -884,7 +829,7 @@ def main() -> int64:
     )
 
     # Session 1: test Cy conditional breakpoint `i == 5 and flag == True`, Stop, and completions.
-    client1 = _DapTestClient()
+    client1 = DapTestClient()
     try:
         init1 = client1.request(
             "initialize",
@@ -960,7 +905,7 @@ def main() -> int64:
         loop_cy.read_text(encoding="utf-8").replace("acc + 10", "acc + 100"),
         encoding="utf-8",
     )
-    client2 = _DapTestClient()
+    client2 = DapTestClient()
     try:
         _ = client2.request(
             "initialize",
@@ -1029,7 +974,7 @@ def main() -> int64:
         encoding="utf-8",
     )
 
-    client = _DapTestClient()
+    client = DapTestClient()
     try:
         _ = client.request(
             "initialize",

@@ -118,9 +118,9 @@ def clean_dwarf_type_to_cy(raw_type: str) -> str:
                 changed = True
     if text in {"_Bool", "bool"}:
         return "bool"
-    if text in {"long long", "int64_t", "int64"}:
+    if text in {"long", "long long", "int64_t", "int64"}:
         return "int64"
-    if text in {"unsigned long long", "uint64_t", "uint64"}:
+    if text in {"unsigned long", "unsigned long long", "uint64_t", "uint64"}:
         return "uint64"
     if text in {"int", "int32_t", "int32"}:
         return "int32"
