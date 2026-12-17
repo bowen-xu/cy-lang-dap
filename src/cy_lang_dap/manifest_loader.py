@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, cast
 
@@ -208,6 +208,7 @@ class LoadedDebugManifest:
     classes: Mapping[str, ClassDebugMeta]
     variants: Mapping[str, tuple[str, ...]]
     exceptions_by_type_id: Mapping[int, str]
+    functions_by_display: Mapping[str, FunctionDebugMeta] = field(default_factory=dict)
 
     @classmethod
     def empty(cls, entry_source_path: str = "") -> LoadedDebugManifest:
@@ -232,8 +233,10 @@ class LoadedDebugManifest:
         if direct is not None:
             return direct
         if sym.startswith("_"):
-            return self.functions_by_abi.get(sym[1:])
-        return None
+            stripped = self.functions_by_abi.get(sym[1:])
+            if stripped is not None:
+                return stripped
+        return self.functions_by_display.get(sym)
 
     def classify_frame(
         self,
@@ -386,6 +389,18 @@ def load_debug_manifest(manifest_path: Path) -> LoadedDebugManifest:
             except ValueError:
                 continue
 
+    functions_by_display: dict[str, FunctionDebugMeta] = {}
+    ambiguous_displays: set[str] = set()
+    for meta in functions_by_abi.values():
+        display = meta.display_name
+        if display in ambiguous_displays:
+            continue
+        if display in functions_by_display:
+            del functions_by_display[display]
+            ambiguous_displays.add(display)
+        else:
+            functions_by_display[display] = meta
+
     return LoadedDebugManifest(
         manifest_path=manifest_path.resolve(),
         entry_source_path=entry_source,
@@ -395,4 +410,5 @@ def load_debug_manifest(manifest_path: Path) -> LoadedDebugManifest:
         classes=classes,
         variants=variants,
         exceptions_by_type_id=exceptions_by_type_id,
+        functions_by_display=functions_by_display,
     )
